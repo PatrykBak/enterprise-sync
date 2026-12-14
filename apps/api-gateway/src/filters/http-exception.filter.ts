@@ -3,13 +3,15 @@ import {
   Catch,
   ExceptionFilter,
   HttpException,
+  HttpStatus,
   Optional,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { ClsService } from 'nestjs-cls';
 import { AppLogger } from '@enterprise-sync/shared';
+import type { JwtPayload } from '../auth/jwt.strategy';
 
-@Catch(HttpException)
+@Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
   constructor(
     private readonly clsService: ClsService,
@@ -20,7 +22,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     ),
   ) {}
 
-  catch(exception: HttpException, host: ArgumentsHost): void {
+  catch(exception: unknown, host: ArgumentsHost): void {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
@@ -43,15 +45,43 @@ export class HttpExceptionFilter implements ExceptionFilter {
         : (headerCorrelation ?? 'not-provided');
     }
 
-    const headerTenant = request.headers['x-tenant-id'];
-    const tenantId = Array.isArray(headerTenant)
-      ? headerTenant[0]
-      : (headerTenant ?? 'not-provided');
+    const authenticatedUser = request.user as JwtPayload | undefined;
+    const tenantId = authenticatedUser?.tenantId;
+
+    if (!(exception instanceof HttpException)) {
+      const stack =
+        exception instanceof Error ? exception.stack : String(exception);
+      this.logger.error(
+        `Unhandled exception [${request.method} ${request.url}]`,
+        stack,
+      );
+
+      response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
+        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+        timestamp: new Date().toISOString(),
+        path: request.url,
+        error: 'Internal server error',
+        correlationId,
+        ...(tenantId ? { tenantId } : {}),
+      });
+      return;
+    }
 
     const status = exception.getStatus();
     const exceptionResponse = exception.getResponse();
 
-    let errorMessages: string | string[] = 'An internal server error occurred';
+    // Preserve structured readiness probe payloads (e.g. 503 with dependency details).
+    if (
+      status === Number(HttpStatus.SERVICE_UNAVAILABLE) &&
+      typeof exceptionResponse === 'object' &&
+      exceptionResponse !== null &&
+      'details' in exceptionResponse
+    ) {
+      response.status(status).json(exceptionResponse);
+      return;
+    }
+
+    let errorMessages: string | string[] = 'Internal server error';
 
     if (typeof exceptionResponse === 'string') {
       errorMessages = exceptionResponse;
@@ -66,8 +96,6 @@ export class HttpExceptionFilter implements ExceptionFilter {
           : String(resMessage);
       } else if ('error' in exceptionResponse) {
         errorMessages = String((exceptionResponse as { error: unknown }).error);
-      } else {
-        errorMessages = JSON.stringify(exceptionResponse);
       }
     }
 
@@ -79,9 +107,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
       this.logger.warn(logMessage);
     }
 
-    const errorForResponse = Array.isArray(errorMessages)
-      ? errorMessages.join(', ')
-      : errorMessages;
+    // Never leak internal details for unexpected 500 errors.
+    const errorForResponse =
+      status >= Number(HttpStatus.INTERNAL_SERVER_ERROR) &&
+      status !== Number(HttpStatus.SERVICE_UNAVAILABLE)
+        ? 'Internal server error'
+        : Array.isArray(errorMessages)
+          ? errorMessages.join(', ')
+          : errorMessages;
 
     response.status(status).json({
       statusCode: status,
@@ -89,7 +122,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       path: request.url,
       error: errorForResponse,
       correlationId,
-      tenantId,
+      ...(tenantId ? { tenantId } : {}),
     });
   }
 }

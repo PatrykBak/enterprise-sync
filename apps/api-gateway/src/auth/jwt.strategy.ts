@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 
 export interface JwtPayload {
   sub: string;
+  tenantId: string;
   role: 'admin' | 'user';
 }
 
@@ -19,7 +20,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   }
 
   validate(payload: JwtPayload): JwtPayload {
-    if (!payload?.sub || !payload?.role) {
+    if (!payload?.sub || !payload?.tenantId || !payload?.role) {
       throw new UnauthorizedException('Invalid token payload');
     }
     return payload;

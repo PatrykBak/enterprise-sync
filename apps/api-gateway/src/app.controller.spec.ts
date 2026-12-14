@@ -2,7 +2,9 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { AppController } from './app.controller';
@@ -35,8 +37,12 @@ describe('AppController', () => {
     fileId: 'file-123',
     sha256: 'hash-123',
     message: 'File accepted',
-    objectKey: 'transactions/file-123/file.ndjson',
+    objectKey: 'tenants/tenant-a/transactions/file-123/file.ndjson',
   };
+
+  const validRequest = {
+    user: { sub: 'tenant-a', tenantId: 'tenant-a', role: 'admin' },
+  } as unknown as Request;
 
   beforeEach(async () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
@@ -61,28 +67,32 @@ describe('AppController', () => {
         appController.syncTransactions(
           undefined as unknown as S3UploadResult,
           'valid-hash',
-          'tenant-1',
+          validRequest,
         ),
       ).rejects.toThrow(BadRequestException);
     });
 
     it('should throw BadRequestException if x-expected-hash header is missing', async () => {
       await expect(
-        appController.syncTransactions(validMockFile, undefined, 'tenant-1'),
+        appController.syncTransactions(validMockFile, undefined, validRequest),
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should throw BadRequestException if x-tenant-id header is missing', async () => {
+    it('should throw UnauthorizedException if authenticated tenant context is missing', async () => {
       await expect(
-        appController.syncTransactions(validMockFile, 'valid-hash', undefined),
-      ).rejects.toThrow(BadRequestException);
+        appController.syncTransactions(
+          validMockFile,
+          'valid-hash',
+          {} as Request,
+        ),
+      ).rejects.toThrow(UnauthorizedException);
     });
 
     it('should delegate to appService and return accepted status when request is valid', async () => {
       const result = await appController.syncTransactions(
         validMockFile,
         'valid-hash',
-        'tenant-1',
+        validRequest,
       );
 
       expect(result).toEqual({
@@ -94,7 +104,7 @@ describe('AppController', () => {
         validMockFile,
         'hash-123',
         'test-correlation-id',
-        'tenant-1',
+        'tenant-a',
       );
     });
 
@@ -104,7 +114,11 @@ describe('AppController', () => {
       );
 
       await expect(
-        appController.syncTransactions(validMockFile, 'valid-hash', 'tenant-1'),
+        appController.syncTransactions(
+          validMockFile,
+          'valid-hash',
+          validRequest,
+        ),
       ).rejects.toThrow(ServiceUnavailableException);
     });
   });

@@ -20,9 +20,9 @@ import { THROTTLER_REDIS_CLIENT } from './throttler-redis.constants';
 
 const throttlerRedisProvider: Provider = {
   provide: THROTTLER_REDIS_CLIENT,
-  inject: [ConfigService],
-  useFactory: (configService: ConfigService) => {
-    return new Redis({
+  inject: [ConfigService, AppLogger],
+  useFactory: (configService: ConfigService, logger: AppLogger) => {
+    const client = new Redis({
       host: configService.get<string>('REDIS_HOST', 'localhost'),
       port: configService.get<number>('REDIS_PORT', 6379),
       password: configService.get<string>('REDIS_PASSWORD'),
@@ -30,11 +30,17 @@ const throttlerRedisProvider: Provider = {
       // Fail fast on Redis outage instead of buffering rate-limit commands in memory.
       enableOfflineQueue: false,
     });
+
+    client.on('error', (err: Error) => {
+      logger.error(`Throttler Redis error: ${err.message}`, err.stack);
+    });
+
+    return client;
   },
 };
 
 @Module({
-  providers: [throttlerRedisProvider],
+  providers: [throttlerRedisProvider, AppLogger],
   exports: [THROTTLER_REDIS_CLIENT],
 })
 class ThrottlerRedisModule {}

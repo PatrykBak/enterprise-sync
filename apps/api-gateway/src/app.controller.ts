@@ -4,15 +4,19 @@ import {
   UseInterceptors,
   UseGuards,
   BadRequestException,
+  UnauthorizedException,
   HttpCode,
   HttpStatus,
   Headers,
+  Req,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { AppService } from './app.service';
 import { FastStreamToS3Interceptor } from './interceptors/fast-stream-s3.interceptor';
 import { UploadedS3File } from './uploaded-s3-file.decorator';
 import type { S3UploadResult } from './s3-upload-result.interface';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
+import type { JwtPayload } from './auth/jwt.strategy';
 import { RolesGuard } from './auth/roles.guard';
 import { Roles } from './auth/roles.decorator';
 import { ClsService } from 'nestjs-cls';
@@ -32,7 +36,7 @@ export class AppController {
   async syncTransactions(
     @UploadedS3File() uploadedFile: S3UploadResult,
     @Headers('x-expected-hash') expectedHash: string | undefined,
-    @Headers('x-tenant-id') tenantId: string | undefined,
+    @Req() req: Request,
   ): Promise<{ status: 'accepted'; correlationId: string }> {
     if (!uploadedFile) {
       throw new BadRequestException('File was not uploaded');
@@ -42,8 +46,9 @@ export class AppController {
       throw new BadRequestException('Missing required header: X-Expected-Hash');
     }
 
-    if (!tenantId) {
-      throw new BadRequestException('Missing required header: X-Tenant-ID');
+    const user = req.user as JwtPayload | undefined;
+    if (!user?.tenantId) {
+      throw new UnauthorizedException('Missing authenticated tenant context');
     }
 
     const correlationId =
@@ -53,7 +58,7 @@ export class AppController {
       uploadedFile,
       uploadedFile.sha256,
       correlationId,
-      tenantId,
+      user.tenantId,
     );
 
     return {

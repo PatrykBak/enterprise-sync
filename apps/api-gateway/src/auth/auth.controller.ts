@@ -12,6 +12,13 @@ import { createHash, timingSafeEqual } from 'crypto';
 import type { JwtPayload } from './jwt.strategy';
 import { LoginDto } from './dto/login.dto';
 
+interface ClientRecord {
+  clientId: string;
+  clientSecret: string;
+  tenantId: string;
+  role: 'admin' | 'user';
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(
@@ -28,20 +35,45 @@ export class AuthController {
     const expectedSecret =
       this.configService.getOrThrow<string>('DEV_SECRET_TOKEN');
 
-    if (clientId !== expectedClientId) {
+    const clients: ClientRecord[] = [
+      {
+        clientId: expectedClientId,
+        clientSecret: expectedSecret,
+        tenantId: 'tenant-a',
+        role: 'admin',
+      },
+      {
+        clientId: 'tenant-a',
+        clientSecret: expectedSecret,
+        tenantId: 'tenant-a',
+        role: 'admin',
+      },
+      {
+        clientId: 'tenant-b',
+        clientSecret: expectedSecret,
+        tenantId: 'tenant-b',
+        role: 'user',
+      },
+    ];
+
+    const matchedClient = clients.find((c) => c.clientId === clientId);
+    if (!matchedClient) {
       throw new UnauthorizedException('Invalid client credentials');
     }
 
     const secretHash = createHash('sha256').update(clientSecret).digest();
-    const expectedHash = createHash('sha256').update(expectedSecret).digest();
+    const expectedHash = createHash('sha256')
+      .update(matchedClient.clientSecret)
+      .digest();
 
     if (!timingSafeEqual(secretHash, expectedHash)) {
       throw new UnauthorizedException('Invalid client credentials');
     }
 
     const payload: JwtPayload = {
-      sub: clientId,
-      role: 'admin',
+      sub: matchedClient.clientId,
+      tenantId: matchedClient.tenantId,
+      role: matchedClient.role,
     };
 
     const accessToken = this.jwtService.sign(payload);

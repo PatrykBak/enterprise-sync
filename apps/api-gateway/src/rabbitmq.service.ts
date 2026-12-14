@@ -7,7 +7,11 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { connect, ConfirmChannel, ChannelModel } from 'amqplib';
-import { AppLogger } from '@enterprise-sync/shared';
+import {
+  AppLogger,
+  assertTransactionSyncTopology,
+} from '@enterprise-sync/shared';
+import { randomUUID } from 'crypto';
 
 export interface RabbitMQOptions {
   exchange: string;
@@ -24,16 +28,19 @@ export class RabbitMQPublishException extends Error {
   }
 }
 
-const DEFAULT_PUBLISH_TIMEOUT_MS = 3000;
-const DEFAULT_MAX_RETRIES = 3;
-const INITIAL_RETRY_DELAY_MS = 500;
-const MAX_RETRY_DELAY_MS = 4000;
+const DEFAULT_PUBLISH_TIMEOUT_MS = 5000;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30000;
 
 @Injectable()
 export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
   private connection?: ChannelModel;
   private channel?: ConfirmChannel;
   private isConnecting = false;
+  private isShuttingDown = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer?: NodeJS.Timeout;
+  private readonly pendingReturns = new Set<string>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -47,7 +54,20 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit(): Promise<void> {
-    if (this.isConnecting) {
+    await this.connectAndSetup();
+  }
+
+  isConnected(): boolean {
+    return (
+      !!this.connection &&
+      !!this.channel &&
+      !this.isConnecting &&
+      !this.isShuttingDown
+    );
+  }
+
+  private async connectAndSetup(): Promise<void> {
+    if (this.isConnecting || this.isShuttingDown) {
       return;
     }
     this.isConnecting = true;
@@ -55,13 +75,38 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.connectWithRetry();
       await this.setupChannel();
+      this.reconnectAttempts = 0;
     } finally {
       this.isConnecting = false;
     }
   }
 
-  isConnected(): boolean {
-    return !!this.connection && !!this.channel && !this.isConnecting;
+  private scheduleReconnect(): void {
+    if (this.isShuttingDown || this.isConnecting || this.reconnectTimer) {
+      return;
+    }
+
+    this.reconnectAttempts += 1;
+    const delay = Math.min(
+      RECONNECT_BASE_DELAY_MS * Math.pow(2, this.reconnectAttempts - 1),
+      RECONNECT_MAX_DELAY_MS,
+    );
+
+    this.logger.warn(
+      `Scheduling RabbitMQ reconnect in ${delay}ms (attempt ${this.reconnectAttempts})`,
+    );
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connectAndSetup().catch((err: unknown) => {
+        this.logger.error(
+          'RabbitMQ reconnect attempt failed',
+          err instanceof Error ? err.stack : String(err),
+        );
+        this.scheduleReconnect();
+      });
+    }, delay);
+    this.reconnectTimer.unref();
   }
 
   private async connectWithRetry(): Promise<void> {
@@ -69,13 +114,18 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     const pass = this.configService.getOrThrow<string>('RABBITMQ_DEFAULT_PASS');
     const host = this.configService.getOrThrow<string>('RABBITMQ_HOST');
     const portStr = this.configService.getOrThrow<string>('RABBITMQ_PORT');
+    const vhost = this.configService.get<string>('RABBITMQ_VHOST', '/');
     const port = Number(portStr);
 
     if (isNaN(port)) {
       throw new Error(`Invalid RABBITMQ_PORT: "${portStr}" is not a number`);
     }
 
-    const url = `amqp://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+    const vhostPart =
+      vhost && vhost !== '/'
+        ? `/${encodeURIComponent(vhost.replace(/^\//, ''))}`
+        : '';
+    const url = `amqp://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}${vhostPart}`;
 
     this.logger.log(`Connecting to RabbitMQ at ${host}:${port}`);
 
@@ -83,12 +133,15 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        this.connection = await connect(url);
+        this.connection = await connect(url, {
+          heartbeat: 30,
+          timeout: 10000,
+        });
         break;
       } catch (error) {
-        if (attempt === maxAttempts) {
+        if (attempt === maxAttempts || this.isShuttingDown) {
           this.logger.error(
-            `Failed to connect to RabbitMQ after ${maxAttempts} attempts`,
+            `Failed to connect to RabbitMQ after ${attempt} attempts`,
           );
           throw error;
         }
@@ -108,6 +161,10 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     });
     this.connection?.on('close', () => {
       this.logger.warn('RabbitMQ connection closed.');
+      this.channel = undefined;
+      this.connection = undefined;
+      this.pendingReturns.clear();
+      this.scheduleReconnect();
     });
   }
 
@@ -116,39 +173,95 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       throw new Error('Cannot setup channel without an active connection');
     }
 
-    this.channel = await this.connection.createConfirmChannel();
+    const channel = await this.connection.createConfirmChannel();
+    this.channel = channel;
 
-    this.channel.on('error', (err: unknown) => {
+    channel.on('error', (err: unknown) => {
       this.logger.error(
         'RabbitMQ channel error:',
         err instanceof Error ? err.stack : String(err),
       );
     });
-    this.channel.on('close', () => {
+    channel.on('close', () => {
       this.logger.warn('RabbitMQ channel closed.');
+      if (this.channel === channel) {
+        this.channel = undefined;
+      }
+      this.pendingReturns.clear();
+      if (!this.isShuttingDown) {
+        if (this.connection) {
+          void this.setupChannel().catch((err: unknown) => {
+            this.logger.error(
+              'Failed to recreate RabbitMQ channel after close',
+              err instanceof Error ? err.stack : String(err),
+            );
+            this.scheduleReconnect();
+          });
+        } else {
+          this.scheduleReconnect();
+        }
+      }
+    });
+    channel.on('return', (returnedMsg: unknown) => {
+      const msg = returnedMsg as {
+        properties?: { messageId?: unknown };
+        fields?: {
+          exchange?: unknown;
+          routingKey?: unknown;
+          replyText?: unknown;
+        };
+      };
+      const returnedMessageId =
+        typeof msg?.properties?.messageId === 'string'
+          ? msg.properties.messageId
+          : undefined;
+      if (returnedMessageId) {
+        this.pendingReturns.add(returnedMessageId);
+      }
+      this.logger.error(
+        `RabbitMQ returned unroutable message (exchange=${String(msg?.fields?.exchange)}, routingKey=${String(msg?.fields?.routingKey)}, replyText=${String(msg?.fields?.replyText)})`,
+      );
     });
 
-    const exchangeName = this.options.exchange;
-    await this.channel.assertExchange(exchangeName, 'topic', { durable: true });
+    await assertTransactionSyncTopology(channel);
 
     this.logger.log(
-      `Connected to RabbitMQ, created ConfirmChannel, and asserted exchange "${exchangeName}"`,
+      `Connected to RabbitMQ, created ConfirmChannel, and asserted topology for "${this.options.exchange}"`,
     );
   }
 
   async onModuleDestroy(): Promise<void> {
-    try {
-      if (this.channel) {
-        await this.channel.close();
+    this.isShuttingDown = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+
+    const ch = this.channel;
+    const conn = this.connection;
+    this.channel = undefined;
+    this.connection = undefined;
+
+    if (ch) {
+      try {
+        await ch.close();
+      } catch (err: unknown) {
+        this.logger.error(
+          'Error closing RabbitMQ channel on destroy',
+          err instanceof Error ? err.stack : String(err),
+        );
       }
-      if (this.connection) {
-        await this.connection.close();
+    }
+
+    if (conn) {
+      try {
+        await conn.close();
+      } catch (err: unknown) {
+        this.logger.error(
+          'Error closing RabbitMQ connection on destroy',
+          err instanceof Error ? err.stack : String(err),
+        );
       }
-    } catch (err: unknown) {
-      this.logger.error(
-        'Error closing RabbitMQ connection on destroy',
-        err instanceof Error ? err.stack : String(err),
-      );
     }
   }
 
@@ -157,7 +270,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     correlationId?: string,
     timeoutMs: number = DEFAULT_PUBLISH_TIMEOUT_MS,
   ): Promise<void> {
-    if (!this.channel) {
+    if (!this.channel || this.isShuttingDown) {
       throw new RabbitMQPublishException(
         'RabbitMQ channel is not available for publishing',
       );
@@ -168,7 +281,10 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       this.clsService.get<string>('correlationId') ||
       'not-provided';
 
-    const maxRetries = DEFAULT_MAX_RETRIES;
+    const messageId =
+      typeof payload.messageId === 'string' && payload.messageId.length > 0
+        ? payload.messageId
+        : randomUUID();
 
     let buffer: Buffer;
     try {
@@ -179,38 +295,27 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        await this.publishWithTimeout(
-          this.options.exchange,
-          this.options.routingKey,
-          buffer,
-          resolvedCorrelationId,
-          timeoutMs,
-        );
-        return;
-      } catch (error: unknown) {
-        const isRetryable = this.isRetryableError(error);
-
-        if (isRetryable && attempt < maxRetries) {
-          const delay = Math.min(
-            Math.pow(2, attempt) * INITIAL_RETRY_DELAY_MS,
-            MAX_RETRY_DELAY_MS,
-          );
-          this.logger.warn(
-            `RabbitMQ publish failed with retryable error (attempt ${attempt + 1}/${maxRetries + 1}): ${this.getErrorMessage(error)}. Retrying in ${delay}ms...`,
-          );
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        } else {
-          this.logger.error(
-            `[CRITICAL] Failed to publish message to RabbitMQ after ${attempt + 1} attempts. CorrelationId: ${resolvedCorrelationId}. Message: ${JSON.stringify(payload)}`,
-          );
-          throw new RabbitMQPublishException(
-            `Failed to publish message after ${attempt + 1} attempts`,
+    try {
+      await this.publishWithTimeout(
+        this.options.exchange,
+        this.options.routingKey,
+        buffer,
+        resolvedCorrelationId,
+        messageId,
+        timeoutMs,
+      );
+    } catch (error: unknown) {
+      const fileId =
+        typeof payload.fileId === 'string' ? payload.fileId : 'unknown';
+      this.logger.error(
+        `[CRITICAL] Failed to publish message to RabbitMQ (fileId=${fileId}, messageId=${messageId}, correlationId=${resolvedCorrelationId}): ${this.getErrorMessage(error)}`,
+      );
+      throw error instanceof RabbitMQPublishException
+        ? error
+        : new RabbitMQPublishException(
+            `Failed to publish message: ${this.getErrorMessage(error)}`,
             error,
           );
-        }
-      }
     }
   }
 
@@ -219,17 +324,35 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     routingKey: string,
     buffer: Buffer,
     correlationId: string,
+    messageId: string,
     timeoutMs: number,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      if (!this.channel) {
-        return reject(
-          new RabbitMQPublishException('Channel closed unexpectedly'),
-        );
+      const channel = this.channel;
+      if (!channel) {
+        reject(new RabbitMQPublishException('Channel closed unexpectedly'));
+        return;
       }
 
+      let settled = false;
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        resolve();
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        this.pendingReturns.delete(messageId);
+        reject(err);
+      };
+
       const timeoutId = setTimeout(() => {
-        reject(
+        finishReject(
           new RabbitMQPublishException(
             `RabbitMQ publish timeout after ${timeoutMs}ms`,
           ),
@@ -237,56 +360,49 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       }, timeoutMs);
 
       try {
-        this.channel.publish(
+        const written = channel.publish(
           exchange,
           routingKey,
           buffer,
           {
             persistent: true,
+            mandatory: true,
+            messageId,
             headers: { 'x-correlation-id': correlationId },
           },
           (err) => {
-            clearTimeout(timeoutId);
             if (err) {
-              reject(
+              finishReject(
                 new RabbitMQPublishException(
                   `Broker rejected message: ${this.getErrorMessage(err)}`,
                   err,
                 ),
               );
-            } else {
-              resolve();
+              return;
             }
+
+            if (this.pendingReturns.delete(messageId)) {
+              finishReject(
+                new RabbitMQPublishException(
+                  'Broker returned message as unroutable (no bound queue)',
+                ),
+              );
+              return;
+            }
+
+            finishResolve();
           },
         );
+
+        if (!written) {
+          this.logger.warn(
+            `RabbitMQ channel write buffer full (backpressure) for messageId=${messageId}`,
+          );
+        }
       } catch (err) {
-        clearTimeout(timeoutId);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        finishReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
-  }
-
-  private isRetryableError(error: unknown): boolean {
-    if (typeof error !== 'object' || error === null) {
-      return false;
-    }
-
-    const err = error as Record<string, unknown>;
-    const code = typeof err.code === 'string' ? err.code : undefined;
-    const message = typeof err.message === 'string' ? err.message : undefined;
-
-    if (code === 'ECONNREFUSED') {
-      return true;
-    }
-
-    if (message) {
-      const lowerMessage = message.toLowerCase();
-      return (
-        lowerMessage.includes('channel') || lowerMessage.includes('timeout')
-      );
-    }
-
-    return false;
   }
 
   private getErrorMessage(error: unknown): string {

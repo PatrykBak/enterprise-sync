@@ -6,6 +6,7 @@ import {
   BadRequestException,
   PayloadTooLargeException,
   InternalServerErrorException,
+  UnauthorizedException,
   HttpException,
   Inject,
   Optional,
@@ -22,6 +23,7 @@ import { S3_CLIENT_TOKEN } from '../s3.module';
 import { ConfigService } from '@nestjs/config';
 import { S3UploadResult } from '../s3-upload-result.interface';
 import { AppLogger } from '@enterprise-sync/shared';
+import type { JwtPayload } from '../auth/jwt.strategy';
 
 const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const S3_UPLOAD_QUEUE_SIZE = 4;
@@ -58,17 +60,14 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       );
     }
 
-    const tenantIdRaw = req.headers['x-tenant-id'];
-    const tenantId = Array.isArray(tenantIdRaw) ? tenantIdRaw[0] : tenantIdRaw;
-    if (!tenantId || tenantId.trim().length === 0) {
-      throw new BadRequestException(
-        'Missing required tenant header: X-Tenant-ID.',
-      );
+    const user = req.user as JwtPayload | undefined;
+    if (!user?.tenantId || user.tenantId.trim().length === 0) {
+      throw new UnauthorizedException('Missing authenticated tenant context.');
     }
 
     const expectedHash = this.extractExpectedHash(req);
 
-    return from(this.processUpload(req, expectedHash)).pipe(
+    return from(this.processUpload(req, expectedHash, user.tenantId)).pipe(
       switchMap((uploadResult: S3UploadResult) => {
         Object.assign(req, { uploadedFile: uploadResult });
         return next.handle();
@@ -94,9 +93,50 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       .replace(/^sha256:/, '');
   }
 
+  private async safeAbortUpload(
+    uploadTask: Upload | undefined,
+    uploadObjectKey: string,
+  ): Promise<void> {
+    if (!uploadTask) {
+      return;
+    }
+
+    try {
+      await uploadTask.abort();
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to abort S3 upload task for key ${uploadObjectKey}`,
+        err instanceof Error ? err.stack : String(err),
+      );
+    }
+  }
+
+  private async safeDeleteObject(uploadObjectKey: string): Promise<void> {
+    if (uploadObjectKey === 'unknown') {
+      return;
+    }
+
+    try {
+      await this.s3Client.send(
+        new DeleteObjectCommand({
+          Bucket: this.bucketName,
+          Key: uploadObjectKey,
+        }),
+      );
+    } catch (cleanupError: unknown) {
+      this.logger.error(
+        `Failed to delete partial or corrupted S3 object for key ${uploadObjectKey}:`,
+        cleanupError instanceof Error
+          ? cleanupError.stack
+          : String(cleanupError),
+      );
+    }
+  }
+
   private async processUpload(
     req: Request,
     expectedHash: string,
+    tenantId: string,
   ): Promise<S3UploadResult> {
     return new Promise((resolve, reject) => {
       const bb = busboy({
@@ -105,19 +145,70 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       });
 
       let isFileDetected = false;
+      let settled = false;
       let uploadTask: Upload | undefined;
       let uploadObjectKey = 'unknown';
+      let activePassThrough: PassThrough | undefined;
 
-      const abortUpload = () => {
-        uploadTask
-          ?.abort()
-          .catch((e: unknown) =>
-            this.logger.error(
-              `Failed to abort S3 upload task for key ${uploadObjectKey}`,
-              e instanceof Error ? e.stack : String(e),
-            ),
-          );
+      const cleanupListeners = () => {
+        req.off('close', onReqClose);
+        req.off('error', onReqError);
       };
+
+      const finishResolve = (result: S3UploadResult) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve(result);
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(err);
+      };
+
+      const cleanupFailedUpload = async () => {
+        await this.safeAbortUpload(uploadTask, uploadObjectKey);
+        await this.safeDeleteObject(uploadObjectKey);
+      };
+
+      const onReqClose = () => {
+        if (req.complete || settled) {
+          return;
+        }
+        this.logger.warn(
+          'Client closed HTTP connection before upload completed. Terminating upload...',
+        );
+        req.unpipe(bb);
+        const abortErr = new BadRequestException(
+          'Connection closed by the client.',
+        );
+        if (activePassThrough && !activePassThrough.destroyed) {
+          activePassThrough.destroy(abortErr);
+        } else {
+          void cleanupFailedUpload().finally(() => {
+            finishReject(abortErr);
+          });
+        }
+      };
+
+      const onReqError = (err: Error) => {
+        this.logger.error('Request stream error during upload', err.stack);
+        req.unpipe(bb);
+        const streamErr = new BadRequestException('Request stream error.');
+        if (activePassThrough && !activePassThrough.destroyed) {
+          activePassThrough.destroy(streamErr);
+        } else {
+          void cleanupFailedUpload().finally(() => {
+            finishReject(streamErr);
+          });
+        }
+      };
+
+      req.on('close', onReqClose);
+      req.on('error', onReqError);
 
       bb.on('file', (_name, fileStream, info) => {
         if (isFileDetected) {
@@ -130,15 +221,16 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         const { filename, mimeType } = info;
 
         if (!this.ALLOWED_MIME_TYPES.includes(mimeType)) {
-          // Drain the rejected stream so Busboy can finish parsing and emit 'close'.
           fileStream.resume();
-          return reject(
+          req.unpipe(bb);
+          finishReject(
             new BadRequestException(
               `Invalid file type: ${mimeType}. Allowed types: ${this.ALLOWED_MIME_TYPES.join(
                 ', ',
               )}`,
             ),
           );
+          return;
         }
 
         const fileId = randomUUID();
@@ -146,7 +238,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           /[^a-zA-Z0-9.-]/g,
           '_',
         );
-        uploadObjectKey = `transactions/${fileId}/${safeName}`;
+        uploadObjectKey = `tenants/${tenantId}/transactions/${fileId}/${safeName}`;
 
         const hasher = createHash('sha256');
 
@@ -158,6 +250,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         });
 
         const passThrough = new PassThrough();
+        activePassThrough = passThrough;
 
         uploadTask = new Upload({
           client: this.s3Client,
@@ -172,15 +265,33 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         });
 
         const uploadPromise = uploadTask.done();
-        // Attach a no-op handler immediately so an early abort/S3 failure does not
-        // trigger an UnhandledPromiseRejection while pipelinePromise is still awaited.
-        uploadPromise.catch(() => {});
+        // Immediately destroy passThrough on early S3 failure so pipeline() unblocks instead of deadlocking on backpressure.
+        uploadPromise.catch((uploadErr: unknown) => {
+          const err =
+            uploadErr instanceof Error
+              ? uploadErr
+              : new Error(String(uploadErr));
+          if (!passThrough.destroyed) {
+            passThrough.destroy(err);
+          }
+        });
 
         const pipelinePromise = pipeline(
           fileStream,
           hashTransform,
           passThrough,
         );
+
+        fileStream.on('limit', () => {
+          req.unpipe(bb);
+          fileStream.resume();
+          const limitErr = new PayloadTooLargeException(
+            `File exceeded the allowed size limit (${MAX_FILE_SIZE_BYTES} bytes).`,
+          );
+          if (!passThrough.destroyed) {
+            passThrough.destroy(limitErr);
+          }
+        });
 
         void this.handleUploadCompletion(
           pipelinePromise,
@@ -189,33 +300,18 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           expectedHash,
           uploadObjectKey,
           fileId,
-          uploadTask,
-          resolve,
-          reject,
+          cleanupFailedUpload,
+          finishResolve,
+          finishReject,
         );
-
-        fileStream.on('limit', () => {
-          abortUpload();
-          reject(
-            new PayloadTooLargeException(
-              `File exceeded the allowed size limit (${MAX_FILE_SIZE_BYTES} bytes).`,
-            ),
-          );
-        });
       });
 
       bb.on('close', () => {
-        if (!isFileDetected) {
-          reject(new BadRequestException('No file found in the request.'));
+        if (!isFileDetected && !settled) {
+          finishReject(
+            new BadRequestException('No file found in the request.'),
+          );
         }
-      });
-
-      req.on('aborted', () => {
-        this.logger.warn(
-          'Client aborted HTTP connection. Terminating upload...',
-        );
-        abortUpload();
-        reject(new BadRequestException('Connection aborted by the client.'));
       });
 
       bb.on('error', (err: Error) => {
@@ -223,12 +319,17 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           'Busboy parsing error. Terminating upload...',
           err.stack,
         );
-        abortUpload();
-        reject(
-          new InternalServerErrorException(
-            `Busboy parsing error: ${err.message}`,
-          ),
+        req.unpipe(bb);
+        const parseErr = new BadRequestException(
+          'Invalid multipart upload payload.',
         );
+        if (activePassThrough && !activePassThrough.destroyed) {
+          activePassThrough.destroy(parseErr);
+        } else {
+          void cleanupFailedUpload().finally(() => {
+            finishReject(parseErr);
+          });
+        }
       });
 
       req.pipe(bb);
@@ -242,45 +343,26 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
     expectedHash: string,
     uploadObjectKey: string,
     fileId: string,
-    uploadTask: Upload | undefined,
-    resolve: (value: S3UploadResult) => void,
-    reject: (error: Error) => void,
+    cleanupFailedUpload: () => Promise<void>,
+    finishResolve: (value: S3UploadResult) => void,
+    finishReject: (error: Error) => void,
   ): Promise<void> {
     try {
-      await pipelinePromise;
+      await Promise.all([pipelinePromise, uploadPromise]);
       const calculatedHash = hasher.digest('hex');
 
       if (calculatedHash !== expectedHash) {
         this.logger.warn(
           `[Integrity Error] Hash mismatch for key ${uploadObjectKey}. Expected: ${expectedHash}, Got: ${calculatedHash}. Aborting upload.`,
         );
-        await uploadTask?.abort();
-
-        // Single-part uploads can finish before abort() runs; delete defensively so
-        // mismatched data does not remain in S3.
-        try {
-          await this.s3Client.send(
-            new DeleteObjectCommand({
-              Bucket: this.bucketName,
-              Key: uploadObjectKey,
-            }),
-          );
-        } catch (cleanupError: unknown) {
-          this.logger.error(
-            `Failed to delete corrupted S3 object for key ${uploadObjectKey}:`,
-            cleanupError instanceof Error
-              ? cleanupError.stack
-              : String(cleanupError),
-          );
-        }
-
-        return reject(new BadRequestException('Checksum mismatch'));
+        await cleanupFailedUpload();
+        finishReject(new BadRequestException('Checksum mismatch'));
+        return;
       }
 
       this.logger.log(
-        `Hash for key ${uploadObjectKey} is valid. Waiting for S3 upload to complete.`,
+        `Hash and S3 upload completed for key ${uploadObjectKey}.`,
       );
-      await uploadPromise;
 
       const result: S3UploadResult = {
         status: 'accepted',
@@ -290,22 +372,20 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         objectKey: uploadObjectKey,
       };
 
-      resolve(result);
+      finishResolve(result);
     } catch (error: unknown) {
+      await cleanupFailedUpload();
+
       if (error instanceof HttpException) {
-        return reject(error);
+        finishReject(error);
+        return;
       }
 
       this.logger.error(
-        `Streaming or upload failed for key ${uploadObjectKey}. Aborting.`,
+        `Streaming or upload failed for key ${uploadObjectKey}. Aborted.`,
         error instanceof Error ? error.stack : String(error),
       );
-      await uploadTask?.abort();
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      reject(
-        new InternalServerErrorException(`Streaming failed: ${errorMessage}`),
-      );
+      finishReject(new InternalServerErrorException('File upload failed'));
     }
   }
 }

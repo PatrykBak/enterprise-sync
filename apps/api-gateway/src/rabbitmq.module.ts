@@ -2,10 +2,11 @@ import { Module, DynamicModule, Provider } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { RabbitMQService } from './rabbitmq.service';
-import { AppLogger } from '@enterprise-sync/shared';
-
-const DEFAULT_EXCHANGE = 'integration.events';
-const DEFAULT_ROUTING_KEY = 'transaction.file.uploaded';
+import {
+  AppLogger,
+  INTEGRATION_EVENTS_EXCHANGE,
+  TX_SYNC_ROUTING_KEY,
+} from '@enterprise-sync/shared';
 
 interface RabbitMQModuleOptions {
   exchange?: string;
@@ -15,8 +16,8 @@ interface RabbitMQModuleOptions {
 @Module({})
 export class RabbitMQModule {
   static forRoot(options: RabbitMQModuleOptions = {}): DynamicModule {
-    const exchange = options.exchange ?? DEFAULT_EXCHANGE;
-    const routingKey = options.routingKey ?? DEFAULT_ROUTING_KEY;
+    const exchange = options.exchange ?? INTEGRATION_EVENTS_EXCHANGE;
+    const routingKey = options.routingKey ?? TX_SYNC_ROUTING_KEY;
 
     if (!exchange || !routingKey) {
       throw new Error('Exchange and routingKey must be non-empty strings');
