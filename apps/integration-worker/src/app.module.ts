@@ -7,6 +7,7 @@ import { RabbitMQModule } from './rabbitmq/rabbitmq.module';
 import { HealthModule } from './health/health.module';
 import { RedisModule } from './redis/redis.module';
 import { S3Module } from './s3/s3.module';
+import { validateEnv } from './config/env.validation';
 
 @Global()
 @Module({
@@ -20,6 +21,7 @@ class GlobalSharedModule {}
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: ['.env', '../../.env'],
+      validate: validateEnv,
     }),
     ClsModule.forRoot({
       global: true,

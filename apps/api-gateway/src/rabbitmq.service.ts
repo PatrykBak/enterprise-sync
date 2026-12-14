@@ -10,6 +10,7 @@ import { connect, ConfirmChannel, ChannelModel } from 'amqplib';
 import {
   AppLogger,
   assertTransactionSyncTopology,
+  type SyncJobPayload,
 } from '@enterprise-sync/shared';
 import { randomUUID } from 'crypto';
 
@@ -113,12 +114,14 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     const user = this.configService.getOrThrow<string>('RABBITMQ_DEFAULT_USER');
     const pass = this.configService.getOrThrow<string>('RABBITMQ_DEFAULT_PASS');
     const host = this.configService.getOrThrow<string>('RABBITMQ_HOST');
-    const portStr = this.configService.getOrThrow<string>('RABBITMQ_PORT');
+    const portValue = this.configService.getOrThrow<number | string>(
+      'RABBITMQ_PORT',
+    );
     const vhost = this.configService.get<string>('RABBITMQ_VHOST', '/');
-    const port = Number(portStr);
+    const port = Number(portValue);
 
-    if (isNaN(port)) {
-      throw new Error(`Invalid RABBITMQ_PORT: "${portStr}" is not a number`);
+    if (!Number.isInteger(port) || port <= 0) {
+      throw new Error(`Invalid RABBITMQ_PORT: "${String(portValue)}"`);
     }
 
     const vhostPart =
@@ -266,7 +269,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
   }
 
   async publish(
-    payload: Record<string, unknown>,
+    payload: SyncJobPayload,
     correlationId?: string,
     timeoutMs: number = DEFAULT_PUBLISH_TIMEOUT_MS,
   ): Promise<void> {

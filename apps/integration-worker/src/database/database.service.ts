@@ -1,7 +1,7 @@
 import {
   Injectable,
   OnModuleInit,
-  OnModuleDestroy,
+  OnApplicationShutdown,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -11,12 +11,28 @@ import type { Pool } from 'pg';
 import pg from 'pg';
 import { AppLogger } from '@enterprise-sync/shared';
 
+export interface JobStatusMetadata {
+  expectedHash?: string;
+  processedCount?: number;
+  skippedCount?: number;
+}
+
+export class DuplicateJobError extends Error {
+  constructor(
+    message: string,
+    public readonly existingJobId?: string,
+  ) {
+    super(message);
+    this.name = 'DuplicateJobError';
+  }
+}
+
 @Injectable()
 export class DatabaseService
   extends PrismaClient
-  implements OnModuleInit, OnModuleDestroy
+  implements OnModuleInit, OnApplicationShutdown
 {
-  private pool: Pool;
+  private readonly pool: Pool;
 
   constructor(
     private readonly configService: ConfigService,
@@ -31,6 +47,9 @@ export class DatabaseService
     const pool = new pg.Pool({
       connectionString,
       max: 10,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+      statement_timeout: 30000,
     });
     const adapter = new PrismaPg(pool);
 
@@ -48,7 +67,7 @@ export class DatabaseService
     await this.$connect();
   }
 
-  async onModuleDestroy(): Promise<void> {
+  async onApplicationShutdown(): Promise<void> {
     await this.$disconnect();
     await this.pool.end();
   }
@@ -66,11 +85,40 @@ export class DatabaseService
     });
   }
 
+  async findActiveDuplicateJob(
+    tenantId: string,
+    expectedHash: string,
+    excludeJobId: string,
+  ): Promise<{ id: string; status: JobStatus } | null> {
+    return this.integrationJob.findFirst({
+      where: {
+        tenantId,
+        expectedHash,
+        id: { not: excludeJobId },
+        status: {
+          in: [JobStatus.PENDING, JobStatus.PROCESSING, JobStatus.COMPLETED],
+        },
+      },
+      select: { id: true, status: true },
+    });
+  }
+
+  async closeDuplicateJob(jobId: string): Promise<void> {
+    await this.integrationJob.updateMany({
+      where: {
+        id: jobId,
+        status: { in: [JobStatus.PENDING, JobStatus.PROCESSING] },
+      },
+      data: { status: JobStatus.FAILED },
+    });
+  }
+
   async updateJobStatus(
     jobId: string,
     fileId: string,
     tenantId: string,
     status: JobStatus,
+    metadata?: JobStatusMetadata,
   ): Promise<void> {
     const existing = await this.integrationJob.findUnique({
       where: { id: jobId },
@@ -82,10 +130,59 @@ export class DatabaseService
       return;
     }
 
-    await this.integrationJob.upsert({
-      where: { id: jobId },
-      update: { status },
-      create: { id: jobId, fileId, tenantId, status },
-    });
+    const updateData: Prisma.IntegrationJobUpdateInput = {
+      status,
+      ...(metadata?.expectedHash !== undefined
+        ? { expectedHash: metadata.expectedHash }
+        : {}),
+      ...(metadata?.processedCount !== undefined
+        ? { processedCount: metadata.processedCount }
+        : {}),
+      ...(metadata?.skippedCount !== undefined
+        ? { skippedCount: metadata.skippedCount }
+        : {}),
+    };
+
+    const createData: Prisma.IntegrationJobCreateInput = {
+      id: jobId,
+      fileId,
+      tenantId,
+      status,
+      ...(metadata?.expectedHash !== undefined
+        ? { expectedHash: metadata.expectedHash }
+        : {}),
+      ...(metadata?.processedCount !== undefined
+        ? { processedCount: metadata.processedCount }
+        : {}),
+      ...(metadata?.skippedCount !== undefined
+        ? { skippedCount: metadata.skippedCount }
+        : {}),
+    };
+
+    try {
+      await this.integrationJob.upsert({
+        where: { id: jobId },
+        update: updateData,
+        create: createData,
+      });
+    } catch (error: unknown) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const duplicate = metadata?.expectedHash
+          ? await this.findActiveDuplicateJob(
+              tenantId,
+              metadata.expectedHash,
+              jobId,
+            )
+          : null;
+        throw new DuplicateJobError(
+          `Active or completed job already exists for tenant=${tenantId}`,
+          duplicate?.id,
+        );
+      }
+      throw error;
+    }
   }
 }

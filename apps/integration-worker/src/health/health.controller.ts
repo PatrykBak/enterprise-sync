@@ -8,6 +8,8 @@ import { AppLogger } from '@enterprise-sync/shared';
 import { RabbitMQConsumerService } from '../rabbitmq/rabbitmq.service';
 import { DatabaseService } from '../database/database.service';
 
+const READINESS_PROBE_TIMEOUT_MS = 2000;
+
 export interface LivenessResponse {
   status: string;
   timestamp: string;
@@ -46,9 +48,18 @@ export class HealthController {
   async getReadiness(): Promise<ReadinessResponse> {
     const rabbitmqConnected = this.rabbitMQService.isConnected();
     let databaseConnected = false;
+    let timeoutId: NodeJS.Timeout | undefined;
 
     try {
-      await this.databaseService.$queryRaw`SELECT 1`;
+      await Promise.race([
+        this.databaseService.$queryRaw`SELECT 1`,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error('Database readiness check timed out')),
+            READINESS_PROBE_TIMEOUT_MS,
+          );
+        }),
+      ]);
       databaseConnected = true;
     } catch (error: unknown) {
       this.logger.error(
@@ -56,6 +67,10 @@ export class HealthController {
         error instanceof Error ? error.stack : String(error),
       );
       databaseConnected = false;
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
     }
 
     const isHealthy = rabbitmqConnected && databaseConnected;

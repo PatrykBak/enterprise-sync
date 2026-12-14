@@ -27,7 +27,7 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
   const TEST_FILE_ID = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
   const TEST_CORRELATION_ID = 'corr-e2e-001';
   const TEST_BUCKET = 'transactions-bucket';
-  const TEST_OBJECT_KEY = `transactions/${TEST_FILE_ID}/test-data.ndjson`;
+  const TEST_OBJECT_KEY = `tenants/${TEST_TENANT_ID}/transactions/${TEST_FILE_ID}/test-data.ndjson`;
 
   beforeAll(async () => {
     process.env.DATABASE_URL =

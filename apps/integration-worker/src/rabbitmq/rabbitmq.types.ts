@@ -1,12 +1,4 @@
-export interface SyncJobPayload {
-  fileId: string;
-  objectKey: string;
-  bucket?: string;
-  expectedHash: string;
-  correlationId: string;
-  tenantId: string;
-  messageId?: string;
-}
+export type { SyncJobPayload } from '@enterprise-sync/shared';
 
 export interface RabbitMQStatus {
   isConnected: boolean;

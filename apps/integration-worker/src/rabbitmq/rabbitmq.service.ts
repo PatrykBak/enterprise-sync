@@ -1,10 +1,15 @@
-import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import {
+  Injectable,
+  OnModuleInit,
+  BeforeApplicationShutdown,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { connect, ConfirmChannel, ConsumeMessage, ChannelModel } from 'amqplib';
 import { NoSuchKey, NoSuchBucket, NotFound } from '@aws-sdk/client-s3';
 import { JobStatus } from '@prisma/client';
 import { z } from 'zod';
+import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import type { SyncJobPayload, RabbitMQStatus } from './rabbitmq.types';
 import type { LockResult } from '../redis/redis.types';
@@ -12,8 +17,12 @@ import {
   AppLogger,
   TX_SYNC_QUEUE,
   assertTransactionSyncTopology,
+  isValidCorrelationId,
 } from '@enterprise-sync/shared';
-import { DatabaseService } from '../database/database.service';
+import {
+  DatabaseService,
+  DuplicateJobError,
+} from '../database/database.service';
 import { RedisLockService } from '../redis/redis-lock.service';
 import { S3ReaderService } from '../s3/s3-reader.service';
 import { TransactionProcessorService } from '../processor/transaction-processor.service';
@@ -24,9 +33,12 @@ import {
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+const SHUTDOWN_TIMEOUT_MS = 15000;
 
 @Injectable()
-export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
+export class RabbitMQConsumerService
+  implements OnModuleInit, BeforeApplicationShutdown
+{
   private connection: ChannelModel | null = null;
   private channel: ConfirmChannel | null = null;
   private consumerTag: string | null = null;
@@ -51,7 +63,7 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
     await this.connectAndStartConsuming();
   }
 
-  async onModuleDestroy(): Promise<void> {
+  async beforeApplicationShutdown(): Promise<void> {
     await this.gracefulShutdown();
   }
 
@@ -119,7 +131,9 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
 
   private async connectWithRetry(): Promise<void> {
     const host = this.configService.get<string>('RABBITMQ_HOST', 'localhost');
-    const port = this.configService.get<number>('RABBITMQ_PORT', 5672);
+    const port = Number(
+      this.configService.get<number | string>('RABBITMQ_PORT', 5672),
+    );
     const user = this.configService.getOrThrow<string>('RABBITMQ_DEFAULT_USER');
     const pass = this.configService.getOrThrow<string>('RABBITMQ_DEFAULT_PASS');
     const vhost = this.configService.get<string>('RABBITMQ_VHOST', '/');
@@ -251,6 +265,7 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
     let expectedHash: string | null = null;
     let tenantId: string | null = null;
     let lockToken: string | null = null;
+    let isCompleted = false;
 
     const releaseLockIfHeld = async (): Promise<void> => {
       if (lockToken && tenantId && expectedHash) {
@@ -264,13 +279,59 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
       }
     };
 
-    const correlationId =
-      extractCorrelationIdFromHeaders(
-        msg.properties.headers as Record<string, unknown> | undefined,
-      ) ?? 'unknown';
+    const { payload, parseError, correlationId } =
+      this.extractPayloadAndCorrelationId(msg);
+
+    const resolveBucket = (candidateBucket?: string): string => {
+      const trimmed = candidateBucket?.trim();
+      if (trimmed) {
+        return trimmed;
+      }
+      return this.configService.getOrThrow<string>('S3_BUCKET_NAME');
+    };
+
+    const cleanupDuplicateAndAck = async (
+      dupPayload: SyncJobPayload,
+      existingJobId?: string,
+    ): Promise<void> => {
+      this.logger.warn(
+        `Duplicate job detected for tenant=${dupPayload.tenantId}, hash=${dupPayload.expectedHash} (existingJobId=${existingJobId ?? 'unknown'}). Closing duplicate ${dupPayload.fileId} and removing redundant S3 object ${dupPayload.objectKey}.`,
+      );
+
+      await this.databaseService.closeDuplicateJob(dupPayload.fileId);
+
+      try {
+        await this.s3ReaderService.deleteObject(
+          resolveBucket(dupPayload.bucket),
+          dupPayload.objectKey,
+        );
+      } catch (s3Err: unknown) {
+        this.logger.warn(
+          `Failed to delete redundant S3 object ${dupPayload.objectKey} for duplicate job ${dupPayload.fileId}: ${s3Err instanceof Error ? s3Err.message : String(s3Err)}`,
+        );
+      }
+
+      try {
+        await releaseLockIfHeld();
+      } catch (lockErr: unknown) {
+        this.logger.warn(
+          `Failed to release lock after duplicate cleanup for job ${dupPayload.fileId}: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
+        );
+      }
+
+      if (this.channel && !this.isChannelClosed) {
+        this.channel.ack(msg);
+      }
+    };
 
     const processWithCls = async (): Promise<void> => {
-      const payload = this.parseAndValidatePayload(msg);
+      if (parseError) {
+        throw parseError;
+      }
+      if (!payload) {
+        throw new Error('Missing or invalid payload properties');
+      }
+
       fileId = payload.fileId;
       expectedHash = payload.expectedHash;
       tenantId = payload.tenantId;
@@ -282,31 +343,57 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
         payload.expectedHash,
       );
 
-      if (lockResult.status === 'COLLISION') {
-        this.logger.warn(
-          'Job with matching tenant and hash is currently processing elsewhere, requeueing with delay',
-        );
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        if (this.channel && !this.isChannelClosed) {
-          this.channel.nack(msg, false, true);
+      switch (lockResult.status) {
+        case 'COLLISION': {
+          this.logger.warn(
+            'Job with matching tenant and hash is currently processing elsewhere, requeueing with delay',
+          );
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          if (this.channel && !this.isChannelClosed) {
+            this.channel.nack(msg, false, true);
+          }
+          return;
         }
+        case 'ACQUIRED': {
+          lockToken = lockResult.token;
+          break;
+        }
+        default: {
+          const exhaustiveCheck: never = lockResult;
+          throw new Error(
+            `Unhandled lock result: ${JSON.stringify(exhaustiveCheck)}`,
+          );
+        }
+      }
+
+      const duplicate = await this.databaseService.findActiveDuplicateJob(
+        payload.tenantId,
+        payload.expectedHash,
+        payload.fileId,
+      );
+      if (duplicate) {
+        await cleanupDuplicateAndAck(payload, duplicate.id);
         return;
       }
 
-      lockToken = lockResult.token;
+      try {
+        // fileId is also used as the integration_jobs primary key (jobId).
+        await this.databaseService.updateJobStatus(
+          payload.fileId,
+          payload.fileId,
+          payload.tenantId,
+          JobStatus.PROCESSING,
+          { expectedHash: payload.expectedHash },
+        );
+      } catch (err: unknown) {
+        if (err instanceof DuplicateJobError) {
+          await cleanupDuplicateAndAck(payload, err.existingJobId);
+          return;
+        }
+        throw err;
+      }
 
-      // fileId is also used as the integration_jobs primary key (jobId).
-      await this.databaseService.updateJobStatus(
-        payload.fileId,
-        payload.fileId,
-        payload.tenantId,
-        JobStatus.PROCESSING,
-      );
-
-      const bucket =
-        payload.bucket ||
-        this.configService.get<string>('S3_BUCKET_NAME') ||
-        this.configService.get<string>('S3_BUCKET', 'transactions-bucket');
+      const bucket = resolveBucket(payload.bucket);
       const key = payload.objectKey;
 
       const { lines, stream } = await this.s3ReaderService.getStream(
@@ -315,19 +402,32 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
       );
       streamWrapper.stream = stream;
 
-      await this.transactionProcessor.processFileWithStream(
-        payload.fileId,
-        lines,
-      );
+      const { processedCount, skippedCount } =
+        await this.transactionProcessor.processFileWithStream(
+          payload.fileId,
+          lines,
+        );
 
       await this.databaseService.updateJobStatus(
         payload.fileId,
         payload.fileId,
         payload.tenantId,
         JobStatus.COMPLETED,
+        {
+          expectedHash: payload.expectedHash,
+          processedCount,
+          skippedCount,
+        },
       );
+      isCompleted = true;
 
-      await releaseLockIfHeld();
+      try {
+        await releaseLockIfHeld();
+      } catch (lockError: unknown) {
+        this.logger.warn(
+          `Job ${payload.fileId} already COMPLETED in PostgreSQL, but failed to release Redis lock: ${lockError instanceof Error ? lockError.message : String(lockError)}`,
+        );
+      }
 
       if (this.channel && !this.isChannelClosed) {
         this.channel.ack(msg);
@@ -341,6 +441,13 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
         processWithCls,
       );
     } catch (error: unknown) {
+      if (isCompleted) {
+        this.logger.warn(
+          `Post-completion operation failed for already COMPLETED job ${fileId ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+
       const errorMessage =
         error instanceof Error ? error.message : String(error);
 
@@ -363,6 +470,7 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
               fileId,
               tenantId,
               JobStatus.FAILED,
+              expectedHash ? { expectedHash } : undefined,
             );
           } catch (dbErr: unknown) {
             this.logger.error(
@@ -371,7 +479,14 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
           }
         }
 
-        await releaseLockIfHeld();
+        try {
+          await releaseLockIfHeld();
+        } catch (lockErr: unknown) {
+          this.logger.warn(
+            `Failed to release lock before DLQ routing: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
+          );
+        }
+
         if (this.channel && !this.isChannelClosed) {
           this.channel.nack(msg, false, false);
         }
@@ -379,14 +494,26 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(
           'Transient error, releasing lock and requeueing message with backoff',
         );
-        await releaseLockIfHeld();
+        try {
+          await releaseLockIfHeld();
+        } catch (lockErr: unknown) {
+          this.logger.warn(
+            `Failed to release lock before requeue: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
+          );
+        }
         await new Promise((resolve) => setTimeout(resolve, 1000));
         if (this.channel && !this.isChannelClosed) {
           this.channel.nack(msg, false, true);
         }
       }
     } finally {
-      await releaseLockIfHeld();
+      try {
+        await releaseLockIfHeld();
+      } catch (lockErr: unknown) {
+        this.logger.warn(
+          `Failed to release lock in finally block: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
+        );
+      }
       this.isProcessing = false;
 
       const s3Stream = streamWrapper.stream;
@@ -394,6 +521,53 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
         s3Stream.destroy();
       }
     }
+  }
+
+  private extractPayloadAndCorrelationId(msg: ConsumeMessage): {
+    payload: SyncJobPayload | null;
+    parseError: Error | null;
+    correlationId: string;
+  } {
+    const headerCorrelationId = extractCorrelationIdFromHeaders(
+      msg.properties.headers as Record<string, unknown> | undefined,
+    );
+
+    let rawCorrelationId: unknown;
+    try {
+      const rawParsed = JSON.parse(msg.content.toString('utf-8')) as unknown;
+      if (
+        typeof rawParsed === 'object' &&
+        rawParsed !== null &&
+        'correlationId' in rawParsed
+      ) {
+        rawCorrelationId = (rawParsed as { correlationId: unknown })
+          .correlationId;
+      }
+    } catch {
+      rawCorrelationId = undefined;
+    }
+
+    let payload: SyncJobPayload | null = null;
+    let parseError: Error | null = null;
+    try {
+      payload = this.parseAndValidatePayload(msg);
+    } catch (error: unknown) {
+      parseError =
+        error instanceof Error
+          ? error
+          : new Error('Missing or invalid payload properties');
+    }
+
+    const payloadCorrelationId = isValidCorrelationId(
+      payload?.correlationId ?? rawCorrelationId,
+    )
+      ? (payload?.correlationId ?? (rawCorrelationId as string)).trim()
+      : undefined;
+
+    const correlationId =
+      headerCorrelationId ?? payloadCorrelationId ?? randomUUID();
+
+    return { payload, parseError, correlationId };
   }
 
   private parseAndValidatePayload(msg: ConsumeMessage): SyncJobPayload {
@@ -414,12 +588,23 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
       correlationId: z.string().min(1, 'correlationId is required'),
       tenantId: z.string().min(1, 'tenantId is required'),
       messageId: z.string().optional(),
+      uploadedAt: z.string().optional(),
     });
 
     const result = payloadSchema.safeParse(parsed);
     if (!result.success) {
       const issues = result.error.issues.map((i) => i.message).join(', ');
       throw new Error(`Missing or invalid payload properties: ${issues}`);
+    }
+
+    const expectedPrefix = `tenants/${result.data.tenantId}/transactions/`;
+    if (
+      !result.data.objectKey.startsWith(expectedPrefix) ||
+      result.data.objectKey.includes('..')
+    ) {
+      throw new Error(
+        `Missing or invalid payload properties: objectKey must start with "${expectedPrefix}"`,
+      );
     }
 
     return result.data;
@@ -504,19 +689,13 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
 
     await this.waitForCurrentProcessing();
 
-    const SHUTDOWN_TIMEOUT_MS = 15000;
-
     if (this.channel) {
       try {
-        await Promise.race([
+        await this.withTimeout(
           this.channel.close(),
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () => reject(new Error('Channel close timeout')),
-              SHUTDOWN_TIMEOUT_MS,
-            ),
-          ),
-        ]);
+          SHUTDOWN_TIMEOUT_MS,
+          'Channel close timeout',
+        );
         this.isChannelClosed = true;
         this.logger.log('Channel closed');
       } catch (error: unknown) {
@@ -530,15 +709,11 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
 
     if (this.connection) {
       try {
-        await Promise.race([
+        await this.withTimeout(
           this.connection.close(),
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () => reject(new Error('Connection close timeout')),
-              SHUTDOWN_TIMEOUT_MS,
-            ),
-          ),
-        ]);
+          SHUTDOWN_TIMEOUT_MS,
+          'Connection close timeout',
+        );
         this.connection = null;
         this.logger.log('Connection closed');
       } catch (error: unknown) {
@@ -553,11 +728,33 @@ export class RabbitMQConsumerService implements OnModuleInit, OnModuleDestroy {
     this.logger.log('Graceful shutdown completed');
   }
 
+  private async withTimeout<T>(
+    operation: Promise<T>,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<T> {
+    let timeoutId: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error(timeoutMessage)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+    }
+  }
+
   private async waitForCurrentProcessing(): Promise<void> {
-    const timeoutMs = 15000;
     const startTime = Date.now();
 
-    while (this.isProcessing && Date.now() - startTime < timeoutMs) {
+    while (this.isProcessing && Date.now() - startTime < SHUTDOWN_TIMEOUT_MS) {
       this.logger.log('Waiting for current message processing to complete...');
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 100);

@@ -23,8 +23,8 @@ export const RawTransactionSchema = z.object({
     .regex(/^[A-Z]{3}$/, 'Currency must be a 3-letter ISO code'),
   senderName: z.string().optional().default(''),
   receiverName: z.string().optional().default(''),
-  senderAccount: z.string().min(1),
-  receiverAccount: z.string().min(1),
+  senderAccount: z.string().trim().min(1),
+  receiverAccount: z.string().trim().min(1),
   timestamp: z.string().datetime({
     offset: true,
     message: 'Invalid ISO timestamp string',
@@ -32,6 +32,11 @@ export const RawTransactionSchema = z.object({
 });
 
 export type RawTransaction = z.infer<typeof RawTransactionSchema>;
+
+export interface ProcessStreamResult {
+  processedCount: number;
+  skippedCount: number;
+}
 
 @Injectable()
 export class TransactionProcessorService {
@@ -44,14 +49,12 @@ export class TransactionProcessorService {
   async processFileWithStream(
     jobId: string,
     lines: AsyncIterable<string>,
-  ): Promise<void> {
-    const batchSize = Math.max(
-      1,
-      parseInt(this.configService.get<string>('BATCH_SIZE') ?? '1000', 10) ||
-        1000,
-    );
+  ): Promise<ProcessStreamResult> {
+    const batchSize = this.resolveBatchSize();
     const buffer: Prisma.TransactionLogCreateManyInput[] = [];
     let lineNumber = 0;
+    let processedCount = 0;
+    let skippedCount = 0;
 
     for await (const line of lines) {
       lineNumber += 1;
@@ -60,6 +63,7 @@ export class TransactionProcessorService {
       try {
         parsed = JSON.parse(line) as unknown;
       } catch {
+        skippedCount += 1;
         this.appLogger.warn(
           `Skipping invalid NDJSON record at line ${lineNumber}: malformed JSON or schema mismatch`,
           'TransactionProcessorService',
@@ -69,6 +73,7 @@ export class TransactionProcessorService {
 
       const validationResult = RawTransactionSchema.safeParse(parsed);
       if (!validationResult.success) {
+        skippedCount += 1;
         this.appLogger.warn(
           `Skipping invalid NDJSON record at line ${lineNumber}: malformed JSON or schema mismatch`,
           'TransactionProcessorService',
@@ -78,6 +83,7 @@ export class TransactionProcessorService {
 
       const masked = this.maskPii(validationResult.data, jobId);
       buffer.push(masked);
+      processedCount += 1;
 
       if (buffer.length >= batchSize) {
         // Copy before clearing so the in-place reset cannot mutate the pending batch.
@@ -90,6 +96,23 @@ export class TransactionProcessorService {
       await this.databaseService.saveTransactionsBatch([...buffer]);
       buffer.length = 0;
     }
+
+    return { processedCount, skippedCount };
+  }
+
+  private resolveBatchSize(): number {
+    const rawBatchSize = this.configService.get<number | string>(
+      'BATCH_SIZE',
+      1000,
+    );
+    const parsedBatchSize =
+      typeof rawBatchSize === 'number'
+        ? rawBatchSize
+        : Number.parseInt(String(rawBatchSize), 10);
+
+    return Number.isInteger(parsedBatchSize) && parsedBatchSize > 0
+      ? parsedBatchSize
+      : 1000;
   }
 
   private maskPii(
@@ -108,12 +131,15 @@ export class TransactionProcessorService {
   }
 
   private maskAccount(account: string): string {
-    if (account.length <= 6) {
-      return '*'.repeat(account.length);
+    const trimmed = account.trim();
+    if (trimmed.length <= 8) {
+      return '******';
     }
 
-    const start = account.substring(0, 2);
-    const end = account.substring(account.length - 4);
-    return `${start}******${end}`;
+    if (trimmed.length <= 11) {
+      return `******${trimmed.slice(-4)}`;
+    }
+
+    return `${trimmed.slice(0, 2)}******${trimmed.slice(-4)}`;
   }
 }

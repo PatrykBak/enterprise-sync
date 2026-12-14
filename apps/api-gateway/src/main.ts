@@ -13,6 +13,20 @@ async function bootstrap(): Promise<void> {
   app.useLogger(logger);
   app.enableShutdownHooks();
 
+  const configService = app.get(ConfigService);
+  const corsOrigins = configService.get<string>('CORS_ORIGINS');
+  app.enableCors(
+    corsOrigins && corsOrigins.trim().length > 0
+      ? {
+          origin: corsOrigins
+            .split(',')
+            .map((origin) => origin.trim())
+            .filter((origin) => origin.length > 0),
+          credentials: true,
+        }
+      : undefined,
+  );
+
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -21,8 +35,7 @@ async function bootstrap(): Promise<void> {
     }),
   );
 
-  const configService = app.get(ConfigService);
-  const port = Number(configService.get('PORT')) || 3000;
+  const port = configService.get<number>('PORT', 3000);
   await app.listen(port);
 }
 

@@ -1,0 +1,85 @@
+import { ConfigService } from '@nestjs/config';
+import type { AppLogger } from '@enterprise-sync/shared';
+import { JobsRepository } from './jobs.repository';
+
+const mockQuery = jest.fn();
+const mockEnd = jest.fn().mockResolvedValue(undefined);
+const mockOn = jest.fn();
+
+jest.mock('pg', () => ({
+  __esModule: true,
+  default: {
+    Pool: jest.fn().mockImplementation(() => ({
+      query: mockQuery,
+      end: mockEnd,
+      on: mockOn,
+    })),
+  },
+}));
+
+describe('JobsRepository', () => {
+  let repository: JobsRepository;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    const configService = {
+      getOrThrow: jest
+        .fn()
+        .mockReturnValue('postgresql://admin:password@localhost:5432/db'),
+    } as unknown as ConfigService;
+    const logger = {
+      error: jest.fn(),
+    } as unknown as AppLogger;
+
+    repository = new JobsRepository(configService, logger);
+  });
+
+  it('should return active job record when matching tenantId and expectedHash exists', async () => {
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ id: 'job-123', fileId: 'job-123', status: 'PROCESSING' }],
+    });
+
+    const result = await repository.findActiveJobByHash(
+      'tenant-a',
+      'a'.repeat(64),
+    );
+
+    expect(result).toEqual({
+      id: 'job-123',
+      fileId: 'job-123',
+      status: 'PROCESSING',
+    });
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "IntegrationJob"'),
+      ['tenant-a', 'a'.repeat(64)],
+    );
+  });
+
+  it('should return existingJobId on PostgreSQL 23505 unique_violation', async () => {
+    mockQuery
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate'), { code: '23505' }),
+      )
+      .mockResolvedValueOnce({
+        rows: [
+          { id: 'existing-job-1', fileId: 'existing-job-1', status: 'PENDING' },
+        ],
+      });
+
+    const result = await repository.createPendingJob(
+      'new-job-2',
+      'tenant-a',
+      'b'.repeat(64),
+    );
+
+    expect(result).toEqual({
+      created: false,
+      existingJobId: 'existing-job-1',
+    });
+  });
+
+  it('should close pg.Pool on module destroy', async () => {
+    await repository.onModuleDestroy();
+    expect(mockEnd).toHaveBeenCalledTimes(1);
+  });
+});

@@ -4,14 +4,17 @@ import {
   Injectable,
   NestInterceptor,
   BadRequestException,
+  ConflictException,
   PayloadTooLargeException,
   InternalServerErrorException,
   UnauthorizedException,
   HttpException,
+  HttpStatus,
   Inject,
   Optional,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import * as path from 'path';
 import busboy from 'busboy';
 import { Upload } from '@aws-sdk/lib-storage';
 import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
@@ -24,10 +27,13 @@ import { ConfigService } from '@nestjs/config';
 import { S3UploadResult } from '../s3-upload-result.interface';
 import { AppLogger } from '@enterprise-sync/shared';
 import type { JwtPayload } from '../auth/jwt.strategy';
+import { JobsRepository } from '../jobs/jobs.repository';
 
 const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const S3_UPLOAD_QUEUE_SIZE = 4;
 const S3_UPLOAD_PART_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
+const MAX_FILENAME_LENGTH = 100;
 
 @Injectable()
 export class FastStreamToS3Interceptor implements NestInterceptor {
@@ -41,6 +47,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
   constructor(
     @Inject(S3_CLIENT_TOKEN) private readonly s3Client: S3Client,
     private readonly configService: ConfigService,
+    @Optional() private readonly jobsRepository?: JobsRepository,
     @Optional()
     private readonly logger: AppLogger = new AppLogger(
       undefined,
@@ -67,12 +74,37 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
 
     const expectedHash = this.extractExpectedHash(req);
 
-    return from(this.processUpload(req, expectedHash, user.tenantId)).pipe(
+    return from(
+      this.checkDuplicateAndUpload(req, expectedHash, user.tenantId),
+    ).pipe(
       switchMap((uploadResult: S3UploadResult) => {
         Object.assign(req, { uploadedFile: uploadResult });
         return next.handle();
       }),
     );
+  }
+
+  private async checkDuplicateAndUpload(
+    req: Request,
+    expectedHash: string,
+    tenantId: string,
+  ): Promise<S3UploadResult> {
+    if (this.jobsRepository) {
+      const existingJob = await this.jobsRepository.findActiveJobByHash(
+        tenantId,
+        expectedHash,
+      );
+      if (existingJob) {
+        throw new ConflictException({
+          statusCode: HttpStatus.CONFLICT,
+          message:
+            'Duplicate file upload: an active or completed job already exists for this tenant and file hash.',
+          jobId: existingJob.id,
+        });
+      }
+    }
+
+    return this.processUpload(req, expectedHash, tenantId);
   }
 
   private extractExpectedHash(req: Request): string {
@@ -81,16 +113,38 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       ? expectedHashRaw[0]
       : expectedHashRaw;
 
-    if (!expectedHash) {
+    if (!expectedHash || expectedHash.trim().length === 0) {
       throw new BadRequestException(
         'Missing required checksum header: X-Expected-Hash.',
       );
     }
 
-    return expectedHash
+    const normalized = expectedHash
       .trim()
       .toLowerCase()
       .replace(/^sha256:/, '');
+
+    if (!SHA256_HEX_REGEX.test(normalized)) {
+      throw new BadRequestException(
+        'Invalid X-Expected-Hash format: expected 64-character SHA-256 hex digest.',
+      );
+    }
+
+    return normalized;
+  }
+
+  private sanitizeFilename(rawFilename: string | undefined): string {
+    const baseName = path.posix
+      .basename((rawFilename ?? 'data.ndjson').replace(/\\/g, '/'))
+      .replace(/\.\./g, '_')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, MAX_FILENAME_LENGTH);
+
+    if (baseName.length === 0 || baseName === '.' || baseName === '..') {
+      return 'data.ndjson';
+    }
+
+    return baseName;
   }
 
   private async safeAbortUpload(
@@ -122,6 +176,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           Bucket: this.bucketName,
           Key: uploadObjectKey,
         }),
+        { abortSignal: AbortSignal.timeout(5000) },
       );
     } catch (cleanupError: unknown) {
       this.logger.error(
@@ -234,10 +289,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         }
 
         const fileId = randomUUID();
-        const safeName = (filename || 'data.ndjson').replace(
-          /[^a-zA-Z0-9.-]/g,
-          '_',
-        );
+        const safeName = this.sanitizeFilename(filename);
         uploadObjectKey = `tenants/${tenantId}/transactions/${fileId}/${safeName}`;
 
         const hasher = createHash('sha256');

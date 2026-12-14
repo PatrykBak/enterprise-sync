@@ -87,15 +87,49 @@ describe('TransactionProcessorService', () => {
       }),
     ];
 
-    await service.processFileWithStream(
+    const result = await service.processFileWithStream(
       '00000000-0000-0000-0000-000000000001',
       Readable.from(mixedLines),
     );
 
+    expect(result).toEqual({ processedCount: 1, skippedCount: 2 });
     expect(databaseService.saveTransactionsBatch.mock.calls).toHaveLength(1);
     const savedBatch = databaseService.saveTransactionsBatch.mock.calls[0][0];
     expect(savedBatch).toHaveLength(1);
     expect(savedBatch[0].transactionId).toBe('tx-valid');
+  });
+
+  it('should mask accounts strictly by trimmed length (<=8, 9-11, >=12)', async () => {
+    const lines = [
+      JSON.stringify({
+        transactionId: 'tx-short',
+        amount: '10.00',
+        currency: 'USD',
+        senderAccount: '  12345678  ',
+        receiverAccount: '123456789',
+        timestamp: '2026-06-26T10:00:00.000Z',
+      }),
+      JSON.stringify({
+        transactionId: 'tx-medium-long',
+        amount: '20.00',
+        currency: 'USD',
+        senderAccount: '12345678901',
+        receiverAccount: '123456789012',
+        timestamp: '2026-06-26T10:00:00.000Z',
+      }),
+    ];
+
+    const result = await service.processFileWithStream(
+      '00000000-0000-0000-0000-000000000001',
+      Readable.from(lines),
+    );
+
+    expect(result).toEqual({ processedCount: 2, skippedCount: 0 });
+    const savedBatch = databaseService.saveTransactionsBatch.mock.calls[0][0];
+    expect(savedBatch[0].senderAccount).toBe('******');
+    expect(savedBatch[0].receiverAccount).toBe('******6789');
+    expect(savedBatch[1].senderAccount).toBe('******8901');
+    expect(savedBatch[1].receiverAccount).toBe('12******9012');
   });
 
   it('should flush batches in chunks matching configured BATCH_SIZE', async () => {

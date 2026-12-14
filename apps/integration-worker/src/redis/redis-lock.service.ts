@@ -1,4 +1,4 @@
-import { Injectable, Inject, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Inject, OnApplicationShutdown } from '@nestjs/common';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
 import { REDIS_CLIENT, LOCK_PREFIX, LOCK_TTL_SECONDS } from './redis.constants';
@@ -14,7 +14,7 @@ end
 `;
 
 @Injectable()
-export class RedisLockService implements OnModuleDestroy {
+export class RedisLockService implements OnApplicationShutdown {
   constructor(
     @Inject(REDIS_CLIENT) private readonly redisClient: Redis,
     private readonly logger: AppLogger,
@@ -62,14 +62,14 @@ export class RedisLockService implements OnModuleDestroy {
       await this.redisClient.eval(RELEASE_LOCK_LUA, 1, key, token);
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.stack : String(error);
-      this.logger.error(
+      this.logger.warn(
         `Failed to release lock for tenant: ${tenantId}, hash: ${expectedHash}`,
         errorMessage,
       );
     }
   }
 
-  async onModuleDestroy(): Promise<void> {
+  async onApplicationShutdown(): Promise<void> {
     try {
       await this.redisClient.quit();
     } catch {

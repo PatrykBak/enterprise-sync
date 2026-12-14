@@ -4,18 +4,42 @@ import { S3Client } from '@aws-sdk/client-s3';
 
 export const S3_CLIENT_TOKEN = Symbol('S3_CLIENT');
 
+function resolveNonEmptyCredential(
+  primary: string | undefined,
+  fallback: string | undefined,
+  credentialLabel: string,
+): string {
+  const primaryTrimmed = primary?.trim();
+  if (primaryTrimmed) {
+    return primaryTrimmed;
+  }
+
+  const fallbackTrimmed = fallback?.trim();
+  if (fallbackTrimmed) {
+    return fallbackTrimmed;
+  }
+
+  throw new Error(
+    `Missing required non-empty S3 credential: ${credentialLabel}`,
+  );
+}
+
 @Module({
   providers: [
     {
       provide: S3_CLIENT_TOKEN,
       inject: [ConfigService],
       useFactory: (configService: ConfigService): S3Client => {
-        const accessKeyId =
-          configService.get<string>('AWS_ACCESS_KEY_ID') ??
-          configService.getOrThrow<string>('MINIO_ROOT_USER');
-        const secretAccessKey =
-          configService.get<string>('AWS_SECRET_ACCESS_KEY') ??
-          configService.getOrThrow<string>('MINIO_ROOT_PASSWORD');
+        const accessKeyId = resolveNonEmptyCredential(
+          configService.get<string>('AWS_ACCESS_KEY_ID'),
+          configService.get<string>('MINIO_ROOT_USER'),
+          'AWS_ACCESS_KEY_ID / MINIO_ROOT_USER',
+        );
+        const secretAccessKey = resolveNonEmptyCredential(
+          configService.get<string>('AWS_SECRET_ACCESS_KEY'),
+          configService.get<string>('MINIO_ROOT_PASSWORD'),
+          'AWS_SECRET_ACCESS_KEY / MINIO_ROOT_PASSWORD',
+        );
 
         return new S3Client({
           region: configService.getOrThrow<string>('S3_REGION'),
@@ -25,6 +49,10 @@ export const S3_CLIENT_TOKEN = Symbol('S3_CLIENT');
             secretAccessKey,
           },
           forcePathStyle: true,
+          requestHandler: {
+            connectionTimeout: 5000,
+            requestTimeout: 30000,
+          },
         });
       },
     },

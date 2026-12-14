@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { ClsService } from 'nestjs-cls';
-import { AppLogger } from '@enterprise-sync/shared';
+import { AppLogger, isValidCorrelationId } from '@enterprise-sync/shared';
 import type { JwtPayload } from '../auth/jwt.strategy';
 
 @Catch()
@@ -40,9 +40,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     if (!correlationId) {
       const headerCorrelation = request.headers['x-correlation-id'];
-      correlationId = Array.isArray(headerCorrelation)
+      const candidate = Array.isArray(headerCorrelation)
         ? headerCorrelation[0]
-        : (headerCorrelation ?? 'not-provided');
+        : headerCorrelation;
+      correlationId = isValidCorrelationId(candidate)
+        ? candidate.trim()
+        : 'not-provided';
     }
 
     const authenticatedUser = request.user as JwtPayload | undefined;
@@ -116,6 +119,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
           ? errorMessages.join(', ')
           : errorMessages;
 
+    const existingJobId =
+      typeof exceptionResponse === 'object' &&
+      exceptionResponse !== null &&
+      'jobId' in exceptionResponse &&
+      typeof (exceptionResponse as { jobId: unknown }).jobId === 'string'
+        ? (exceptionResponse as { jobId: string }).jobId
+        : undefined;
+
     response.status(status).json({
       statusCode: status,
       timestamp: new Date().toISOString(),
@@ -123,6 +134,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       error: errorForResponse,
       correlationId,
       ...(tenantId ? { tenantId } : {}),
+      ...(existingJobId ? { jobId: existingJobId } : {}),
     });
   }
 }

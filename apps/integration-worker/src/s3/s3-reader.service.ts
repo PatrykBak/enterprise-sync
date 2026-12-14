@@ -1,7 +1,7 @@
 import {
   Injectable,
   OnModuleInit,
-  OnModuleDestroy,
+  OnApplicationShutdown,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -9,6 +9,7 @@ import {
   S3Client,
   GetObjectCommand,
   GetObjectCommandInput,
+  DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { Readable } from 'stream';
 import * as readline from 'readline';
@@ -19,9 +20,29 @@ export interface S3ReadResult {
   stream: Readable;
 }
 
+function resolveNonEmptyCredential(
+  primary: string | undefined,
+  fallback: string | undefined,
+  credentialLabel: string,
+): string {
+  const primaryTrimmed = primary?.trim();
+  if (primaryTrimmed) {
+    return primaryTrimmed;
+  }
+
+  const fallbackTrimmed = fallback?.trim();
+  if (fallbackTrimmed) {
+    return fallbackTrimmed;
+  }
+
+  throw new Error(
+    `Missing required non-empty S3 credential: ${credentialLabel}`,
+  );
+}
+
 @Injectable()
-export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
-  private s3Client!: S3Client;
+export class S3ReaderService implements OnModuleInit, OnApplicationShutdown {
+  private readonly s3Client: S3Client;
 
   constructor(
     private readonly configService: ConfigService,
@@ -30,15 +51,17 @@ export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
       undefined,
       S3ReaderService.name,
     ),
-  ) {}
-
-  onModuleInit(): void {
-    const accessKeyId =
-      this.configService.get<string>('AWS_ACCESS_KEY_ID') ??
-      this.configService.getOrThrow<string>('MINIO_ROOT_USER');
-    const secretAccessKey =
-      this.configService.get<string>('AWS_SECRET_ACCESS_KEY') ??
-      this.configService.getOrThrow<string>('MINIO_ROOT_PASSWORD');
+  ) {
+    const accessKeyId = resolveNonEmptyCredential(
+      this.configService.get<string>('AWS_ACCESS_KEY_ID'),
+      this.configService.get<string>('MINIO_ROOT_USER'),
+      'AWS_ACCESS_KEY_ID / MINIO_ROOT_USER',
+    );
+    const secretAccessKey = resolveNonEmptyCredential(
+      this.configService.get<string>('AWS_SECRET_ACCESS_KEY'),
+      this.configService.get<string>('MINIO_ROOT_PASSWORD'),
+      'AWS_SECRET_ACCESS_KEY / MINIO_ROOT_PASSWORD',
+    );
 
     this.s3Client = new S3Client({
       region: this.configService.getOrThrow<string>('S3_REGION'),
@@ -51,14 +74,20 @@ export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
       forcePathStyle: true,
       requestChecksumCalculation: 'WHEN_REQUIRED',
       responseChecksumValidation: 'WHEN_REQUIRED',
+      requestHandler: {
+        connectionTimeout: 5000,
+        requestTimeout: 30000,
+      },
     });
+  }
 
+  onModuleInit(): void {
     this.logger.log('S3ReaderService client initialized successfully');
   }
 
-  onModuleDestroy(): void {
+  onApplicationShutdown(): void {
     try {
-      this.s3Client?.destroy();
+      this.s3Client.destroy();
       this.logger.log('S3ReaderService client destroyed cleanly');
     } catch (err: unknown) {
       this.logger.error(
@@ -66,6 +95,16 @@ export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
         err instanceof Error ? err.stack : String(err),
       );
     }
+  }
+
+  async deleteObject(bucket: string, key: string): Promise<void> {
+    await this.s3Client.send(
+      new DeleteObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      }),
+      { abortSignal: AbortSignal.timeout(5000) },
+    );
   }
 
   async getStream(bucket: string, key: string): Promise<S3ReadResult> {
