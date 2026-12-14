@@ -1,4 +1,4 @@
-export { AppLogger } from "./app.logger.js";
+export { AppLogger } from './app.logger.js';
 export {
   INTEGRATION_EVENTS_EXCHANGE,
   INTEGRATION_EVENTS_DLX,
@@ -6,5 +6,10 @@ export {
   TX_SYNC_DLQ,
   TX_SYNC_ROUTING_KEY,
   assertTransactionSyncTopology,
-} from "./rabbitmq-topology.js";
-export type { AmqpTopologyChannel } from "./rabbitmq-topology.js";
+} from './rabbitmq-topology.js';
+export type { AmqpTopologyChannel } from './rabbitmq-topology.js';
+export {
+  CORRELATION_ID_REGEX,
+  isValidCorrelationId,
+} from './sync-job.types.js';
+export type { SyncJobPayload } from './sync-job.types.js';

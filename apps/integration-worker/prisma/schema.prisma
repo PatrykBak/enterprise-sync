@@ -14,12 +14,15 @@ enum JobStatus {
 }
 
 model IntegrationJob {
-  id        String    @id @default(uuid()) @db.Uuid
-  fileId    String    @unique
-  tenantId  String
-  status    JobStatus @default(PENDING)
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  id             String    @id @default(uuid()) @db.Uuid
+  fileId         String    @unique
+  tenantId       String
+  expectedHash   String?
+  status         JobStatus @default(PENDING)
+  processedCount Int       @default(0)
+  skippedCount   Int       @default(0)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   transactions TransactionLog[]
 
@@ -36,7 +39,7 @@ model TransactionLog {
   receiverAccount String
   timestamp       DateTime
 
-  job IntegrationJob @relation(fields: [jobId], references: [id])
+  job IntegrationJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
   @@unique([jobId, transactionId])
 }
