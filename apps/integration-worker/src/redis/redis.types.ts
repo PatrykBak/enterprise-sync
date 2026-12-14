@@ -1,6 +1,3 @@
 export type LockResult =
-  | { status: 'ACQUIRED' }
-  | {
-      status: 'COLLISION';
-      currentState: 'PROCESSING' | 'COMPLETED' | 'UNKNOWN';
-    };
+  | { status: 'ACQUIRED'; token: string }
+  | { status: 'COLLISION' };

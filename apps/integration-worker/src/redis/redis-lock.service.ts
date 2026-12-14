@@ -1,13 +1,17 @@
 import { Injectable, Inject, OnModuleDestroy } from '@nestjs/common';
 import Redis from 'ioredis';
-import {
-  REDIS_CLIENT,
-  LOCK_PREFIX,
-  LOCK_TTL_SECONDS,
-  FINALIZE_TTL_SECONDS,
-} from './redis.constants';
+import { randomUUID } from 'crypto';
+import { REDIS_CLIENT, LOCK_PREFIX, LOCK_TTL_SECONDS } from './redis.constants';
 import { LockResult } from './redis.types';
 import { AppLogger } from '@enterprise-sync/shared';
+
+const RELEASE_LOCK_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end
+`;
 
 @Injectable()
 export class RedisLockService implements OnModuleDestroy {
@@ -21,31 +25,22 @@ export class RedisLockService implements OnModuleDestroy {
     expectedHash: string,
   ): Promise<LockResult> {
     const key = `${LOCK_PREFIX}${tenantId}:${expectedHash}`;
+    const token = randomUUID();
 
     try {
       const result = await this.redisClient.set(
         key,
-        'PROCESSING',
+        token,
         'EX',
         LOCK_TTL_SECONDS,
         'NX',
       );
 
       if (result === 'OK') {
-        return { status: 'ACQUIRED' };
+        return { status: 'ACQUIRED', token };
       }
 
-      const currentValue = await this.redisClient.get(key);
-
-      if (currentValue === 'PROCESSING') {
-        return { status: 'COLLISION', currentState: 'PROCESSING' };
-      }
-
-      if (currentValue === 'COMPLETED') {
-        return { status: 'COLLISION', currentState: 'COMPLETED' };
-      }
-
-      return { status: 'COLLISION', currentState: 'UNKNOWN' };
+      return { status: 'COLLISION' };
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.stack : String(error);
       this.logger.error(
@@ -56,41 +51,15 @@ export class RedisLockService implements OnModuleDestroy {
     }
   }
 
-  async updateLockStatus(
+  async releaseLock(
     tenantId: string,
     expectedHash: string,
-    status: 'COMPLETED' | 'FAILED',
+    token: string,
   ): Promise<void> {
     const key = `${LOCK_PREFIX}${tenantId}:${expectedHash}`;
 
     try {
-      const result = await this.redisClient.set(
-        key,
-        status,
-        'EX',
-        FINALIZE_TTL_SECONDS,
-      );
-
-      if (result !== 'OK') {
-        throw new Error(
-          `Failed to update lock status for tenant: ${tenantId}, hash: ${expectedHash} to ${status}`,
-        );
-      }
-    } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.stack : String(error);
-      this.logger.error(
-        `Failed to update lock status for tenant: ${tenantId}, hash: ${expectedHash} to ${status}`,
-        errorMessage,
-      );
-      throw error;
-    }
-  }
-
-  async releaseLock(tenantId: string, expectedHash: string): Promise<void> {
-    const key = `${LOCK_PREFIX}${tenantId}:${expectedHash}`;
-
-    try {
-      await this.redisClient.del(key);
+      await this.redisClient.eval(RELEASE_LOCK_LUA, 1, key, token);
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.stack : String(error);
       this.logger.error(

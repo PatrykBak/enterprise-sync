@@ -1,9 +1,15 @@
-import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import {
+  Injectable,
+  OnModuleInit,
+  OnModuleDestroy,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PrismaClient, Prisma } from '@prisma/client';
+import { PrismaClient, Prisma, JobStatus } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import type { Pool } from 'pg';
 import pg from 'pg';
+import { AppLogger } from '@enterprise-sync/shared';
 
 @Injectable()
 export class DatabaseService
@@ -12,7 +18,14 @@ export class DatabaseService
 {
   private pool: Pool;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    @Optional()
+    private readonly logger: AppLogger = new AppLogger(
+      undefined,
+      DatabaseService.name,
+    ),
+  ) {
     const connectionString = configService.getOrThrow<string>('DATABASE_URL');
 
     const pool = new pg.Pool({
@@ -23,6 +36,12 @@ export class DatabaseService
 
     super({ adapter });
     this.pool = pool;
+    this.pool.on('error', (err: Error) => {
+      this.logger.error(
+        `PostgreSQL idle pool client error: ${err.message}`,
+        err.stack,
+      );
+    });
   }
 
   async onModuleInit(): Promise<void> {
@@ -50,7 +69,8 @@ export class DatabaseService
   async updateJobStatus(
     jobId: string,
     fileId: string,
-    status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED',
+    tenantId: string,
+    status: JobStatus,
   ): Promise<void> {
     const existing = await this.integrationJob.findUnique({
       where: { id: jobId },
@@ -58,14 +78,14 @@ export class DatabaseService
     });
 
     // Prevent redelivered or out-of-order messages from regressing a completed job.
-    if (existing?.status === 'COMPLETED' && status === 'PROCESSING') {
+    if (existing?.status === JobStatus.COMPLETED) {
       return;
     }
 
     await this.integrationJob.upsert({
       where: { id: jobId },
       update: { status },
-      create: { id: jobId, fileId, status },
+      create: { id: jobId, fileId, tenantId, status },
     });
   }
 }

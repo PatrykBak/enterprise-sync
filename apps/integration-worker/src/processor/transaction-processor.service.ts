@@ -8,25 +8,25 @@ import { z } from 'zod';
 export const RawTransactionSchema = z.object({
   transactionId: z.string().min(1),
   amount: z
-    .union([z.string().trim(), z.number()])
-    .transform((val) => (typeof val === 'number' ? val.toFixed(2) : val))
-    .pipe(
-      z
-        .string()
-        .regex(
-          /^\d+(\.\d{1,2})?$/,
-          'Amount must be a positive decimal with up to 2 decimal places',
-        )
-        .refine((val) => parseFloat(val) > 0, {
-          message: 'Amount must be greater than zero',
-        }),
-    ),
-  currency: z.string().min(1),
+    .string()
+    .trim()
+    .regex(
+      /^\d{1,16}(\.\d{1,2})?$/,
+      'Amount must be a positive decimal with up to 16 integer digits and 2 decimal places',
+    )
+    .refine((val) => new Prisma.Decimal(val).gt(0), {
+      message: 'Amount must be greater than zero',
+    }),
+  currency: z
+    .string()
+    .trim()
+    .regex(/^[A-Z]{3}$/, 'Currency must be a 3-letter ISO code'),
   senderName: z.string().optional().default(''),
   receiverName: z.string().optional().default(''),
   senderAccount: z.string().min(1),
   receiverAccount: z.string().min(1),
-  timestamp: z.string().refine((val) => !isNaN(Date.parse(val)), {
+  timestamp: z.string().datetime({
+    offset: true,
     message: 'Invalid ISO timestamp string',
   }),
 });

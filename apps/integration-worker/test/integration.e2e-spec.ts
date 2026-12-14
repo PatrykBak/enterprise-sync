@@ -211,6 +211,7 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
         data: {
           id: TEST_FILE_ID,
           fileId: TEST_FILE_ID,
+          tenantId: TEST_TENANT_ID,
           status: JobStatus.PENDING,
         },
       });

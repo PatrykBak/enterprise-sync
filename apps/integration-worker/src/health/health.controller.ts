@@ -1,4 +1,10 @@
-import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { AppLogger } from '@enterprise-sync/shared';
 import { RabbitMQConsumerService } from '../rabbitmq/rabbitmq.service';
 import { DatabaseService } from '../database/database.service';
 
@@ -12,7 +18,6 @@ export interface ReadinessResponse {
   details: {
     rabbitmq: boolean;
     database: boolean;
-    error?: string;
   };
   timestamp: string;
 }
@@ -22,6 +27,11 @@ export class HealthController {
   constructor(
     private readonly rabbitMQService: RabbitMQConsumerService,
     private readonly databaseService: DatabaseService,
+    @Optional()
+    private readonly logger: AppLogger = new AppLogger(
+      undefined,
+      HealthController.name,
+    ),
   ) {}
 
   @Get('liveness')
@@ -36,13 +46,15 @@ export class HealthController {
   async getReadiness(): Promise<ReadinessResponse> {
     const rabbitmqConnected = this.rabbitMQService.isConnected();
     let databaseConnected = false;
-    let databaseError: string | undefined;
 
     try {
       await this.databaseService.$queryRaw`SELECT 1`;
       databaseConnected = true;
     } catch (error: unknown) {
-      databaseError = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        'Database readiness check failed',
+        error instanceof Error ? error.stack : String(error),
+      );
       databaseConnected = false;
     }
 
@@ -52,7 +64,6 @@ export class HealthController {
       details: {
         rabbitmq: rabbitmqConnected,
         database: databaseConnected,
-        ...(databaseError ? { error: databaseError } : {}),
       },
       timestamp: new Date().toISOString(),
     };

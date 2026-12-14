@@ -88,9 +88,22 @@ export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
       crlfDelay: Infinity,
     });
 
+    const streamErrors: Error[] = [];
+    const onStreamError = (err: Error) => {
+      streamErrors.push(err);
+      rl.close();
+    };
+
+    body.on('error', onStreamError);
+    rl.on('error', onStreamError);
+
     return {
       lines: (async function* () {
         try {
+          if (streamErrors.length > 0) {
+            throw streamErrors[0];
+          }
+
           for await (const line of rl) {
             const trimmed = line.trim();
             if (trimmed.length === 0) {
@@ -98,8 +111,14 @@ export class S3ReaderService implements OnModuleInit, OnModuleDestroy {
             }
             yield trimmed;
           }
+
+          if (streamErrors.length > 0) {
+            throw streamErrors[0];
+          }
         } finally {
-          // Always tear down readline and the S3 body stream on early exit or error.
+          // Always tear down listeners, readline, and the S3 body stream on early exit or error.
+          body.off('error', onStreamError);
+          rl.off('error', onStreamError);
           rl.close();
           body.destroy();
         }
