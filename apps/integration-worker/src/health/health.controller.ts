@@ -1,12 +1,15 @@
 import {
   Controller,
   Get,
+  Inject,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { AppLogger } from '@enterprise-sync/shared';
 import { RabbitMQConsumerService } from '../rabbitmq/rabbitmq.service';
 import { DatabaseService } from '../database/database.service';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 
 const READINESS_PROBE_TIMEOUT_MS = 2000;
 
@@ -20,6 +23,7 @@ export interface ReadinessResponse {
   details: {
     rabbitmq: boolean;
     database: boolean;
+    redis: boolean;
   };
   timestamp: string;
 }
@@ -29,6 +33,7 @@ export class HealthController {
   constructor(
     private readonly rabbitMQService: RabbitMQConsumerService,
     private readonly databaseService: DatabaseService,
+    @Inject(REDIS_CLIENT) private readonly redisClient: Redis,
     @Optional()
     private readonly logger: AppLogger = new AppLogger(
       undefined,
@@ -47,38 +52,18 @@ export class HealthController {
   @Get('readiness')
   async getReadiness(): Promise<ReadinessResponse> {
     const rabbitmqConnected = this.rabbitMQService.isConnected();
-    let databaseConnected = false;
-    let timeoutId: NodeJS.Timeout | undefined;
+    const [databaseConnected, redisConnected] = await Promise.all([
+      this.checkDatabaseReadiness(),
+      this.checkRedisReadiness(),
+    ]);
 
-    try {
-      await Promise.race([
-        this.databaseService.$queryRaw`SELECT 1`,
-        new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(
-            () => reject(new Error('Database readiness check timed out')),
-            READINESS_PROBE_TIMEOUT_MS,
-          );
-        }),
-      ]);
-      databaseConnected = true;
-    } catch (error: unknown) {
-      this.logger.error(
-        'Database readiness check failed',
-        error instanceof Error ? error.stack : String(error),
-      );
-      databaseConnected = false;
-    } finally {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-      }
-    }
-
-    const isHealthy = rabbitmqConnected && databaseConnected;
+    const isHealthy = rabbitmqConnected && databaseConnected && redisConnected;
     const responsePayload: ReadinessResponse = {
       status: isHealthy ? 'ok' : 'error',
       details: {
         rabbitmq: rabbitmqConnected,
         database: databaseConnected,
+        redis: redisConnected,
       },
       timestamp: new Date().toISOString(),
     };
@@ -88,5 +73,59 @@ export class HealthController {
     }
 
     return responsePayload;
+  }
+
+  private async checkDatabaseReadiness(): Promise<boolean> {
+    try {
+      await this.withTimeout(
+        this.databaseService.$queryRaw`SELECT 1`,
+        'Database readiness check timed out',
+      );
+      return true;
+    } catch (error: unknown) {
+      this.logger.error(
+        'Database readiness check failed',
+        error instanceof Error ? error.stack : String(error),
+      );
+      return false;
+    }
+  }
+
+  private async checkRedisReadiness(): Promise<boolean> {
+    try {
+      const pong = await this.withTimeout(
+        this.redisClient.ping(),
+        'Redis readiness check timed out',
+      );
+      return pong === 'PONG';
+    } catch (error: unknown) {
+      this.logger.error(
+        'Redis readiness check failed',
+        error instanceof Error ? error.stack : String(error),
+      );
+      return false;
+    }
+  }
+
+  private async withTimeout<T>(
+    operation: Promise<T>,
+    timeoutMessage: string,
+  ): Promise<T> {
+    let timeoutId: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error(timeoutMessage)),
+            READINESS_PROBE_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+    }
   }
 }

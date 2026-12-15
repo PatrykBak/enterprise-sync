@@ -9,6 +9,15 @@ export interface ActiveJobRecord {
   status: 'PENDING' | 'PROCESSING' | 'COMPLETED';
 }
 
+export interface JobStatusRecord {
+  id: string;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  processedCount: number;
+  skippedCount: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export type CreatePendingJobResult =
   | { created: true }
   | { created: false; existingJobId: string };
@@ -97,5 +106,20 @@ export class JobsRepository implements OnModuleDestroy {
        WHERE id = $1 AND status = 'PENDING'`,
       [jobId],
     );
+  }
+
+  async findJobByIdForTenant(
+    jobId: string,
+    tenantId: string,
+  ): Promise<JobStatusRecord | null> {
+    const result = await this.pool.query<JobStatusRecord>(
+      `SELECT id, status, "processedCount", "skippedCount", "createdAt", "updatedAt"
+       FROM "IntegrationJob"
+       WHERE id = $1 AND "tenantId" = $2
+       LIMIT 1`,
+      [jobId, tenantId],
+    );
+
+    return result.rows[0] ?? null;
   }
 }

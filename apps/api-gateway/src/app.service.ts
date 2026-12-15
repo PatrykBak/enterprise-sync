@@ -3,6 +3,7 @@ import {
   Inject,
   ConflictException,
   HttpStatus,
+  NotFoundException,
   ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
@@ -13,7 +14,19 @@ import { S3_CLIENT_TOKEN } from './s3.module';
 import { S3UploadResult } from './s3-upload-result.interface';
 import { AppLogger, type SyncJobPayload } from '@enterprise-sync/shared';
 import { randomUUID } from 'crypto';
-import { JobsRepository } from './jobs/jobs.repository';
+import {
+  JobsRepository,
+  type CreatePendingJobResult,
+} from './jobs/jobs.repository';
+
+export interface SyncJobStatusDto {
+  jobId: string;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  processedCount: number;
+  skippedCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
 
 @Injectable()
 export class AppService {
@@ -38,13 +51,19 @@ export class AppService {
     expectedHash: string,
     correlationId: string,
     tenantId: string,
-  ): Promise<void> {
+  ): Promise<string> {
     if (this.jobsRepository) {
-      const createResult = await this.jobsRepository.createPendingJob(
-        uploadedFile.fileId,
-        tenantId,
-        expectedHash,
-      );
+      let createResult: CreatePendingJobResult;
+      try {
+        createResult = await this.jobsRepository.createPendingJob(
+          uploadedFile.fileId,
+          tenantId,
+          expectedHash,
+        );
+      } catch (dbErr: unknown) {
+        await this.rollbackS3Object(uploadedFile.objectKey);
+        throw dbErr;
+      }
 
       if (!createResult.created) {
         await this.rollbackS3Object(uploadedFile.objectKey);
@@ -73,6 +92,7 @@ export class AppService {
       this.logger.log(
         `Event successfully published to the broker for file: ${uploadedFile.fileId}`,
       );
+      return uploadedFile.fileId;
     } catch (error: unknown) {
       this.logger.error(
         `Failed to publish event for file ${uploadedFile.fileId}:`,
@@ -96,6 +116,35 @@ export class AppService {
         'System temporarily unavailable. File rejected.',
       );
     }
+  }
+
+  async getSyncJobStatus(
+    jobId: string,
+    tenantId: string,
+  ): Promise<SyncJobStatusDto> {
+    if (!this.jobsRepository) {
+      throw new ServiceUnavailableException('Job tracking is unavailable');
+    }
+
+    const job = await this.jobsRepository.findJobByIdForTenant(jobId, tenantId);
+    if (!job) {
+      throw new NotFoundException('Job not found');
+    }
+
+    return {
+      jobId: job.id,
+      status: job.status,
+      processedCount: Number(job.processedCount),
+      skippedCount: Number(job.skippedCount),
+      createdAt:
+        job.createdAt instanceof Date
+          ? job.createdAt.toISOString()
+          : String(job.createdAt),
+      updatedAt:
+        job.updatedAt instanceof Date
+          ? job.updatedAt.toISOString()
+          : String(job.updatedAt),
+    };
   }
 
   private async rollbackS3Object(objectKey: string): Promise<void> {

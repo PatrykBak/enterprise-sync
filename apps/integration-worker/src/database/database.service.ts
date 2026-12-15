@@ -74,15 +74,16 @@ export class DatabaseService
 
   async saveTransactionsBatch(
     transactions: Prisma.TransactionLogCreateManyInput[],
-  ): Promise<void> {
+  ): Promise<number> {
     if (transactions.length === 0) {
-      return;
+      return 0;
     }
 
-    await this.transactionLog.createMany({
+    const result = await this.transactionLog.createMany({
       data: transactions,
       skipDuplicates: true,
     });
+    return result.count;
   }
 
   async findActiveDuplicateJob(

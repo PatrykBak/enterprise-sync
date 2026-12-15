@@ -1,6 +1,9 @@
 import {
   Controller,
+  Get,
   Post,
+  Param,
+  ParseUUIDPipe,
   UseInterceptors,
   UseGuards,
   BadRequestException,
@@ -11,7 +14,7 @@ import {
   Req,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { AppService } from './app.service';
+import { AppService, type SyncJobStatusDto } from './app.service';
 import { FastStreamToS3Interceptor } from './interceptors/fast-stream-s3.interceptor';
 import { UploadedS3File } from './uploaded-s3-file.decorator';
 import type { S3UploadResult } from './s3-upload-result.interface';
@@ -37,7 +40,7 @@ export class AppController {
     @UploadedS3File() uploadedFile: S3UploadResult,
     @Headers('x-expected-hash') expectedHash: string | undefined,
     @Req() req: Request,
-  ): Promise<{ status: 'accepted'; correlationId: string }> {
+  ): Promise<{ status: 'accepted'; jobId: string; correlationId: string }> {
     if (!uploadedFile) {
       throw new BadRequestException('File was not uploaded');
     }
@@ -54,7 +57,7 @@ export class AppController {
     const correlationId =
       this.clsService.get<string>('correlationId') ?? 'not-provided';
 
-    await this.appService.processSyncTransaction(
+    const jobId = await this.appService.processSyncTransaction(
       uploadedFile,
       uploadedFile.sha256,
       correlationId,
@@ -63,7 +66,22 @@ export class AppController {
 
     return {
       status: 'accepted',
+      jobId,
       correlationId,
     };
+  }
+
+  @Get('sync-transactions/:jobId')
+  @UseGuards(JwtAuthGuard)
+  async getSyncJobStatus(
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Req() req: Request,
+  ): Promise<SyncJobStatusDto> {
+    const user = req.user as JwtPayload | undefined;
+    if (!user?.tenantId) {
+      throw new UnauthorizedException('Missing authenticated tenant context');
+    }
+
+    return this.appService.getSyncJobStatus(jobId, user.tenantId);
   }
 }

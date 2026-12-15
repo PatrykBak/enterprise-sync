@@ -5,18 +5,24 @@ import { DatabaseService } from '../database/database.service';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 
+const POSITIVE_DECIMAL_REGEX = /^\d{1,16}(\.\d{1,2})?$/;
+
 export const RawTransactionSchema = z.object({
   transactionId: z.string().min(1),
   amount: z
     .string()
     .trim()
     .regex(
-      /^\d{1,16}(\.\d{1,2})?$/,
+      POSITIVE_DECIMAL_REGEX,
       'Amount must be a positive decimal with up to 16 integer digits and 2 decimal places',
     )
-    .refine((val) => new Prisma.Decimal(val).gt(0), {
-      message: 'Amount must be greater than zero',
-    }),
+    .refine(
+      (val) =>
+        POSITIVE_DECIMAL_REGEX.test(val) && new Prisma.Decimal(val).gt(0),
+      {
+        message: 'Amount must be greater than zero',
+      },
+    ),
   currency: z
     .string()
     .trim()
@@ -83,18 +89,27 @@ export class TransactionProcessorService {
 
       const masked = this.maskPii(validationResult.data, jobId);
       buffer.push(masked);
-      processedCount += 1;
 
       if (buffer.length >= batchSize) {
         // Copy before clearing so the in-place reset cannot mutate the pending batch.
-        await this.databaseService.saveTransactionsBatch([...buffer]);
+        const batch = [...buffer];
         buffer.length = 0;
+        const inserted =
+          await this.databaseService.saveTransactionsBatch(batch);
+        const persisted =
+          typeof inserted === 'number' ? inserted : batch.length;
+        processedCount += persisted;
+        skippedCount += Math.max(0, batch.length - persisted);
       }
     }
 
     if (buffer.length > 0) {
-      await this.databaseService.saveTransactionsBatch([...buffer]);
+      const batch = [...buffer];
       buffer.length = 0;
+      const inserted = await this.databaseService.saveTransactionsBatch(batch);
+      const persisted = typeof inserted === 'number' ? inserted : batch.length;
+      processedCount += persisted;
+      skippedCount += Math.max(0, batch.length - persisted);
     }
 
     return { processedCount, skippedCount };

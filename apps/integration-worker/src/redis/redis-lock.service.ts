@@ -70,6 +70,14 @@ export class RedisLockService implements OnApplicationShutdown {
   }
 
   async onApplicationShutdown(): Promise<void> {
+    if (
+      this.redisClient.status === 'wait' ||
+      this.redisClient.status === 'end'
+    ) {
+      this.redisClient.disconnect();
+      return;
+    }
+
     try {
       await this.redisClient.quit();
     } catch {
