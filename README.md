@@ -60,7 +60,7 @@ The script keeps running because both services run in watch mode. Use `Ctrl+C` t
 
 ### Storage bucket initialization
 
-`docker-compose.yml` includes a one-shot `minio-init` container (`minio/minio`) that waits until `minio` is healthy and automatically creates the bucket defined in `S3_BUCKET_NAME` (default `transactions-bucket`) via `mc mb --ignore-existing`. In production environments outside Docker Compose, ensure the bucket configured in `S3_BUCKET_NAME` already exists before starting the services.
+`docker-compose.yml` includes a one-shot `minio-init` container (`pgsty/silo`) that waits until `minio` is healthy and automatically creates the bucket defined in `S3_BUCKET_NAME` (default `transactions-bucket`) via `mc mb --ignore-existing`. In production environments outside Docker Compose, ensure the bucket configured in `S3_BUCKET_NAME` already exists before starting the services.
 
 ### PowerShell equivalent (Windows native)
 
