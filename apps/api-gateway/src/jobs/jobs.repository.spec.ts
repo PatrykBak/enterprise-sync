@@ -78,6 +78,45 @@ describe('JobsRepository', () => {
     });
   });
 
+  it('should find job by id scoped to tenantId', async () => {
+    const row = {
+      id: 'job-123',
+      status: 'COMPLETED',
+      processedCount: 5,
+      skippedCount: 1,
+      createdAt: new Date('2026-12-14T20:00:00.000Z'),
+      updatedAt: new Date('2026-12-14T20:01:00.000Z'),
+    };
+    mockQuery.mockResolvedValueOnce({ rows: [row] });
+
+    const result = await repository.findJobByIdForTenant('job-123', 'tenant-a');
+
+    expect(result).toEqual(row);
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining('WHERE id = $1 AND "tenantId" = $2'),
+      ['job-123', 'tenant-a'],
+    );
+  });
+
+  it('should return null when job does not exist for tenant', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+
+    const result = await repository.findJobByIdForTenant('job-123', 'tenant-b');
+
+    expect(result).toBeNull();
+  });
+
+  it('should delete only PENDING job during rollback', async () => {
+    mockQuery.mockResolvedValueOnce({ rowCount: 1 });
+
+    await repository.deletePendingJob('job-123');
+
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining("status = 'PENDING'"),
+      ['job-123'],
+    );
+  });
+
   it('should close pg.Pool on module destroy', async () => {
     await repository.onModuleDestroy();
     expect(mockEnd).toHaveBeenCalledTimes(1);

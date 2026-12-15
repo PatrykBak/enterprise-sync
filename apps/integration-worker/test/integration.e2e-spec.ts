@@ -135,8 +135,65 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
     }
   });
 
+  const waitForJobStatus = async (
+    fileId: string,
+    targetStatus: JobStatus,
+    timeoutMs = 15_000,
+  ) => {
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeoutMs) {
+      const job = await prisma.integrationJob.findFirst({
+        where: { fileId },
+      });
+      if (job && job.status === targetStatus) {
+        return job;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 150);
+      });
+    }
+    return null;
+  };
+
+  const publishJob = async (
+    fileId: string,
+    objectKey: string,
+    expectedHash: string,
+    correlationId = TEST_CORRELATION_ID,
+  ): Promise<void> => {
+    await prisma.integrationJob.create({
+      data: {
+        id: fileId,
+        fileId,
+        tenantId: TEST_TENANT_ID,
+        expectedHash,
+        status: JobStatus.PENDING,
+      },
+    });
+
+    const payload = {
+      fileId,
+      objectKey,
+      bucket: TEST_BUCKET,
+      expectedHash,
+      correlationId,
+      tenantId: TEST_TENANT_ID,
+    };
+
+    rabbitChannel.publish(
+      'integration.events',
+      'transaction.file.uploaded',
+      Buffer.from(JSON.stringify(payload), 'utf-8'),
+      {
+        headers: { 'x-correlation-id': correlationId },
+        persistent: true,
+      },
+    );
+    await rabbitChannel.waitForConfirms();
+  };
+
   describe('Active Polling & PII Masking', () => {
-    it('should process NDJSON file from MinIO and mask PII in senderAccount', async () => {
+    it('should process NDJSON file from MinIO, persist counts, and mask PII in senderAccount', async () => {
       const testTransactions = [
         {
           transactionId: 'txn-001',
@@ -207,55 +264,17 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
         }),
       );
 
-      await prisma.integrationJob.create({
-        data: {
-          id: TEST_FILE_ID,
-          fileId: TEST_FILE_ID,
-          tenantId: TEST_TENANT_ID,
-          status: JobStatus.PENDING,
-        },
-      });
+      await publishJob(TEST_FILE_ID, TEST_OBJECT_KEY, computedHash);
 
-      const payload = {
-        fileId: TEST_FILE_ID,
-        objectKey: TEST_OBJECT_KEY,
-        bucket: TEST_BUCKET,
-        expectedHash: computedHash,
-        correlationId: TEST_CORRELATION_ID,
-        tenantId: TEST_TENANT_ID,
-      };
-
-      rabbitChannel.publish(
-        'integration.events',
-        'transaction.file.uploaded',
-        Buffer.from(JSON.stringify(payload), 'utf-8'),
-        {
-          headers: { 'x-correlation-id': TEST_CORRELATION_ID },
-          persistent: true,
-        },
+      const completedJob = await waitForJobStatus(
+        TEST_FILE_ID,
+        JobStatus.COMPLETED,
       );
-      await rabbitChannel.waitForConfirms();
 
-      const startTime = Date.now();
-      const timeoutMs = 15_000;
-      let jobStatus: JobStatus | null = null;
-
-      while (Date.now() - startTime < timeoutMs) {
-        const job = await prisma.integrationJob.findFirst({
-          where: { fileId: TEST_FILE_ID },
-        });
-
-        if (job && job.status === JobStatus.COMPLETED) {
-          jobStatus = job.status;
-          break;
-        }
-
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 200);
-        });
-      }
-
-      expect(jobStatus).toBe(JobStatus.COMPLETED);
+      expect(completedJob).not.toBeNull();
+      expect(completedJob?.status).toBe(JobStatus.COMPLETED);
+      expect(completedJob?.processedCount).toBe(5);
+      expect(completedJob?.skippedCount).toBe(0);
 
       const transactionLogs = await prisma.transactionLog.findMany({
         where: { jobId: TEST_FILE_ID },
@@ -281,10 +300,198 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
         expect(log.receiverAccount).toMatch(/^[A-Z]{2}\*{6}\d{4}$/);
       });
     }, 20_000);
+
+    it('should complete empty NDJSON file with processedCount=0 and skippedCount=0', async () => {
+      const emptyFileId = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22';
+      const emptyKey = `tenants/${TEST_TENANT_ID}/transactions/${emptyFileId}/empty.ndjson`;
+      const emptyContent = '\n\n';
+      const emptyHash = crypto
+        .createHash('sha256')
+        .update(emptyContent)
+        .digest('hex');
+
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: TEST_BUCKET,
+          Key: emptyKey,
+          Body: emptyContent,
+          ContentType: 'application/x-ndjson',
+        }),
+      );
+
+      await publishJob(emptyFileId, emptyKey, emptyHash, 'corr-e2e-empty');
+
+      const completedJob = await waitForJobStatus(
+        emptyFileId,
+        JobStatus.COMPLETED,
+      );
+
+      expect(completedJob?.status).toBe(JobStatus.COMPLETED);
+      expect(completedJob?.processedCount).toBe(0);
+      expect(completedJob?.skippedCount).toBe(0);
+
+      const logs = await prisma.transactionLog.findMany({
+        where: { jobId: emptyFileId },
+      });
+      expect(logs).toHaveLength(0);
+    }, 20_000);
+
+    it('should skip corrupted JSON lines (poison pills) without failing the job', async () => {
+      const poisonFileId = 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a33';
+      const poisonKey = `tenants/${TEST_TENANT_ID}/transactions/${poisonFileId}/poison.ndjson`;
+      const lines = [
+        '{corrupted-json-line',
+        JSON.stringify({
+          transactionId: 'txn-ok-1',
+          amount: '100.00',
+          currency: 'USD',
+          senderAccount: 'US123456789012',
+          receiverAccount: 'US987654321098',
+          timestamp: '2026-12-14T20:00:00.000Z',
+        }),
+        JSON.stringify({
+          transactionId: 'txn-bad-schema',
+          amount: '-50.00',
+          currency: 'USD',
+          senderAccount: 'US123456789012',
+          receiverAccount: 'US987654321098',
+          timestamp: '2026-12-14T20:00:00.000Z',
+        }),
+        JSON.stringify({
+          transactionId: 'txn-ok-2',
+          amount: '200.00',
+          currency: 'EUR',
+          senderAccount: 'DE123456789012',
+          receiverAccount: 'DE987654321098',
+          timestamp: '2026-12-14T20:01:00.000Z',
+        }),
+      ].join('\n');
+      const poisonHash = crypto
+        .createHash('sha256')
+        .update(lines)
+        .digest('hex');
+
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: TEST_BUCKET,
+          Key: poisonKey,
+          Body: lines,
+          ContentType: 'application/x-ndjson',
+        }),
+      );
+
+      await publishJob(poisonFileId, poisonKey, poisonHash, 'corr-e2e-poison');
+
+      const completedJob = await waitForJobStatus(
+        poisonFileId,
+        JobStatus.COMPLETED,
+      );
+
+      expect(completedJob?.status).toBe(JobStatus.COMPLETED);
+      expect(completedJob?.processedCount).toBe(2);
+      expect(completedJob?.skippedCount).toBe(2);
+
+      const logs = await prisma.transactionLog.findMany({
+        where: { jobId: poisonFileId },
+        orderBy: { transactionId: 'asc' },
+      });
+      expect(logs.map((l) => l.transactionId)).toEqual([
+        'txn-ok-1',
+        'txn-ok-2',
+      ]);
+    }, 20_000);
+
+    it('should skip duplicate transactionId entries within the same file via skipDuplicates', async () => {
+      const dupFileId = 'd0eebc99-9c0b-4ef8-bb6d-6bb9bd380a44';
+      const dupKey = `tenants/${TEST_TENANT_ID}/transactions/${dupFileId}/dups.ndjson`;
+      const tx1 = {
+        transactionId: 'txn-dup-1',
+        amount: '50.00',
+        currency: 'PLN',
+        senderAccount: 'PL123456789012',
+        receiverAccount: 'PL987654321098',
+        timestamp: '2026-12-14T20:00:00.000Z',
+      };
+      const tx2 = {
+        transactionId: 'txn-dup-2',
+        amount: '75.00',
+        currency: 'PLN',
+        senderAccount: 'PL123456789012',
+        receiverAccount: 'PL987654321098',
+        timestamp: '2026-12-14T20:01:00.000Z',
+      };
+      const content = [tx1, tx1, tx2].map((t) => JSON.stringify(t)).join('\n');
+      const dupHash = crypto.createHash('sha256').update(content).digest('hex');
+
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: TEST_BUCKET,
+          Key: dupKey,
+          Body: content,
+          ContentType: 'application/x-ndjson',
+        }),
+      );
+
+      await publishJob(dupFileId, dupKey, dupHash, 'corr-e2e-dup-tx');
+
+      const completedJob = await waitForJobStatus(
+        dupFileId,
+        JobStatus.COMPLETED,
+      );
+
+      expect(completedJob?.status).toBe(JobStatus.COMPLETED);
+      expect(completedJob?.processedCount).toBe(2);
+      expect(completedJob?.skippedCount).toBe(1);
+
+      const logs = await prisma.transactionLog.findMany({
+        where: { jobId: dupFileId },
+        orderBy: { transactionId: 'asc' },
+      });
+      expect(logs).toHaveLength(2);
+    }, 20_000);
+
+    it('should mark job FAILED and route message to tx-sync-jobs-dlq on missing S3 object (NoSuchKey)', async () => {
+      const missingFileId = 'e0eebc99-9c0b-4ef8-bb6d-6bb9bd380a55';
+      const missingKey = `tenants/${TEST_TENANT_ID}/transactions/${missingFileId}/missing.ndjson`;
+      const missingHash = crypto
+        .createHash('sha256')
+        .update('missing-file')
+        .digest('hex');
+
+      await publishJob(
+        missingFileId,
+        missingKey,
+        missingHash,
+        'corr-e2e-missing',
+      );
+
+      const failedJob = await waitForJobStatus(missingFileId, JobStatus.FAILED);
+      expect(failedJob?.status).toBe(JobStatus.FAILED);
+
+      const dlqStart = Date.now();
+      let dlqMessageContent: { fileId?: string } | null = null;
+      while (Date.now() - dlqStart < 10_000) {
+        const dlqMsg = await rabbitChannel.get('tx-sync-jobs-dlq', {
+          noAck: true,
+        });
+        if (dlqMsg) {
+          dlqMessageContent = JSON.parse(dlqMsg.content.toString('utf-8')) as {
+            fileId?: string;
+          };
+          break;
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 150);
+        });
+      }
+
+      expect(dlqMessageContent).not.toBeNull();
+      expect(dlqMessageContent?.fileId).toBe(missingFileId);
+    }, 20_000);
   });
 
   describe('Health Check (Docker Compose)', () => {
-    it('should return readiness status ok when all dependencies are connected', async () => {
+    it('should return readiness status ok when RabbitMQ, PostgreSQL, and Redis are connected', async () => {
       const server = app.getHttpServer() as unknown as Parameters<
         typeof request
       >[0];
@@ -297,12 +504,14 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
         details: {
           rabbitmq: boolean;
           database: boolean;
+          redis: boolean;
         };
       };
       expect(body).toHaveProperty('status', 'ok');
       expect(body).toHaveProperty('details');
       expect(body.details).toHaveProperty('rabbitmq', true);
       expect(body.details).toHaveProperty('database', true);
+      expect(body.details).toHaveProperty('redis', true);
     });
 
     it('should return liveness status ok', async () => {

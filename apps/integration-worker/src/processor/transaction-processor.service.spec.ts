@@ -1,6 +1,9 @@
 import { Readable } from 'node:stream';
 import { Test, TestingModule } from '@nestjs/testing';
-import { TransactionProcessorService } from './transaction-processor.service';
+import {
+  RawTransactionSchema,
+  TransactionProcessorService,
+} from './transaction-processor.service';
 import { ConfigService } from '@nestjs/config';
 import { DatabaseService } from '../database/database.service';
 import { AppLogger } from '@enterprise-sync/shared';
@@ -172,5 +175,133 @@ describe('TransactionProcessorService', () => {
     expect(databaseService.saveTransactionsBatch.mock.calls[1][0]).toHaveLength(
       1,
     );
+  });
+
+  it('should return zero counts and skip DB calls for an empty NDJSON stream', async () => {
+    const result = await service.processFileWithStream(
+      '00000000-0000-0000-0000-000000000001',
+      Readable.from([]),
+    );
+
+    expect(result).toEqual({ processedCount: 0, skippedCount: 0 });
+    expect(databaseService.saveTransactionsBatch.mock.calls).toHaveLength(0);
+  });
+
+  it('should count duplicate rows skipped by saveTransactionsBatch in skippedCount', async () => {
+    databaseService.saveTransactionsBatch.mockResolvedValueOnce(1);
+
+    const lines = [
+      JSON.stringify({
+        transactionId: 'tx-dup',
+        amount: '10.00',
+        currency: 'USD',
+        senderAccount: 'PL1111111111',
+        receiverAccount: 'PL2222222222',
+        timestamp: '2026-06-26T10:00:00.000Z',
+      }),
+      JSON.stringify({
+        transactionId: 'tx-dup',
+        amount: '10.00',
+        currency: 'USD',
+        senderAccount: 'PL1111111111',
+        receiverAccount: 'PL2222222222',
+        timestamp: '2026-06-26T10:00:00.000Z',
+      }),
+    ];
+
+    const result = await service.processFileWithStream(
+      '00000000-0000-0000-0000-000000000001',
+      Readable.from(lines),
+    );
+
+    expect(result).toEqual({ processedCount: 1, skippedCount: 1 });
+  });
+
+  describe('maskAccount edge cases', () => {
+    const mask = (account: string): string =>
+      (
+        service as unknown as {
+          maskAccount: (value: string) => string;
+        }
+      ).maskAccount(account);
+
+    it('should mask accounts of length 1..8 as ******', () => {
+      expect(mask('1')).toBe('******');
+      expect(mask('12345678')).toBe('******');
+      expect(mask('  12345678  ')).toBe('******');
+    });
+
+    it('should mask accounts of length 9..11 preserving only last 4 chars', () => {
+      expect(mask('123456789')).toBe('******6789');
+      expect(mask('12345678901')).toBe('******8901');
+    });
+
+    it('should mask accounts of length >=12 preserving first 2 and last 4 chars', () => {
+      expect(mask('123456789012')).toBe('12******9012');
+    });
+  });
+
+  describe('RawTransactionSchema edge cases', () => {
+    const baseTx = {
+      transactionId: 'tx-edge-1',
+      amount: '0.01',
+      currency: 'PLN',
+      senderAccount: 'PL123456789012',
+      receiverAccount: 'PL987654321098',
+      timestamp: '2026-12-14T20:00:00.000Z',
+    };
+
+    it('should accept boundary valid decimals (0.01 and 16 integer digits + 2 decimals)', () => {
+      expect(RawTransactionSchema.safeParse(baseTx).success).toBe(true);
+      expect(
+        RawTransactionSchema.safeParse({
+          ...baseTx,
+          amount: '9999999999999999.99',
+        }).success,
+      ).toBe(true);
+    });
+
+    it('should reject zero, negative, >2 decimal places, and >16 integer digits', () => {
+      for (const badAmount of [
+        '0',
+        '0.00',
+        '-5.00',
+        '10.123',
+        '12345678901234567.00',
+        'abc',
+      ]) {
+        expect(
+          RawTransactionSchema.safeParse({ ...baseTx, amount: badAmount })
+            .success,
+        ).toBe(false);
+      }
+    });
+
+    it('should reject invalid currency, empty accounts, empty transactionId, and timestamp without offset', () => {
+      expect(
+        RawTransactionSchema.safeParse({ ...baseTx, currency: 'pln' }).success,
+      ).toBe(false);
+      expect(
+        RawTransactionSchema.safeParse({ ...baseTx, currency: 'PL' }).success,
+      ).toBe(false);
+      expect(
+        RawTransactionSchema.safeParse({ ...baseTx, senderAccount: '   ' })
+          .success,
+      ).toBe(false);
+      expect(
+        RawTransactionSchema.safeParse({ ...baseTx, receiverAccount: '' })
+          .success,
+      ).toBe(false);
+      expect(
+        RawTransactionSchema.safeParse({ ...baseTx, transactionId: '' })
+          .success,
+      ).toBe(false);
+      expect(
+        RawTransactionSchema.safeParse({
+          ...baseTx,
+          timestamp: '2026-12-14T20:00:00',
+        }).success,
+      ).toBe(false);
+    });
   });
 });

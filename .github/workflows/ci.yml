@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'refactor/**'
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Lint, Unit & E2E Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: admin
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: enterprise_db
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U admin -d enterprise_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - '6379:6379'
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      rabbitmq:
+        image: rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: admin
+          RABBITMQ_DEFAULT_PASS: password
+        ports:
+          - '5672:5672'
+          - '15672:15672'
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://admin:password@localhost:5432/enterprise_db
+      RABBITMQ_HOST: localhost
+      RABBITMQ_PORT: '5672'
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: password
+      REDIS_HOST: localhost
+      REDIS_PORT: '6379'
+      REDIS_DB: '0'
+      S3_ENDPOINT_URL: http://localhost:9000
+      S3_REGION: eu-central-1
+      S3_BUCKET_NAME: transactions-bucket
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      DEV_SECRET_TOKEN: dev-secret-token
+      JWT_SECRET: super-secret-jwt-key-dev
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared library
+        run: pnpm --filter @enterprise-sync/shared build
+
+      - name: Generate Prisma Client
+        run: pnpm --filter integration-worker exec prisma generate
+
+      - name: Typecheck (tsc --noEmit)
+        run: |
+          pnpm --filter api-gateway exec tsc --noEmit
+          pnpm --filter integration-worker exec tsc --noEmit
+
+      - name: Lint (read-only)
+        run: |
+          pnpm --filter api-gateway lint
+          pnpm --filter integration-worker lint
+
+      - name: Unit tests
+        run: |
+          pnpm --filter api-gateway test
+          pnpm --filter integration-worker test
+
+      - name: Start MinIO container
+        run: |
+          docker run -d --name ci-minio \
+            -p 9000:9000 \
+            -e MINIO_ROOT_USER=admin \
+            -e MINIO_ROOT_PASSWORD=password \
+            minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9000/minio/health/live; then
+              echo "MinIO is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MinIO failed to become ready"
+          exit 1
+
+      - name: Deploy Prisma migrations
+        run: pnpm --filter integration-worker exec prisma migrate deploy
+
+      - name: E2E tests
+        run: |
+          pnpm --filter api-gateway test:e2e
+          pnpm --filter integration-worker test:e2e
+
+      - name: Stop MinIO container
+        if: always()
+        run: docker rm -f ci-minio || true

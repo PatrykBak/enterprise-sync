@@ -2,7 +2,9 @@ import { Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { JobStatus } from '@prisma/client';
+import { NoSuchBucket, NoSuchKey, NotFound } from '@aws-sdk/client-s3';
 import type { ConsumeMessage } from 'amqplib';
+import { ZodError } from 'zod';
 import type { AppLogger } from '@enterprise-sync/shared';
 import type { DatabaseService } from '../database/database.service';
 import type { RedisLockService } from '../redis/redis-lock.service';
@@ -242,5 +244,158 @@ describe('RabbitMQConsumerService', () => {
     expect(cancelMock).toHaveBeenCalledWith('consumer-1');
     expect(channelCloseMock).toHaveBeenCalledTimes(1);
     expect(connectionCloseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('should mark job FAILED and route to DLQ immediately on NoSuchKey from S3', async () => {
+    getStreamMock.mockRejectedValueOnce(
+      new NoSuchKey({
+        message: 'The specified key does not exist.',
+        $metadata: { httpStatusCode: 404 },
+      }),
+    );
+    const msg = makeMessage(validPayload, {
+      'x-correlation-id': 'header-corr-nosuchkey',
+    });
+
+    await invokeProcessMessage(msg);
+
+    expect(updateJobStatusMock).toHaveBeenCalledWith(
+      validFileId,
+      validFileId,
+      'tenant-a',
+      JobStatus.FAILED,
+      { expectedHash: validPayload.expectedHash },
+    );
+    expect(releaseLockMock).toHaveBeenCalledTimes(1);
+    expect(nackMock).toHaveBeenCalledWith(msg, false, false);
+  });
+
+  describe('parseAndValidatePayload', () => {
+    const parsePayload = (msg: ConsumeMessage) =>
+      (
+        service as unknown as {
+          parseAndValidatePayload: (m: ConsumeMessage) => unknown;
+        }
+      ).parseAndValidatePayload(msg);
+
+    it('should parse valid SyncJobPayload with matching tenant objectKey prefix', () => {
+      const msg = makeMessage(validPayload);
+      expect(parsePayload(msg)).toEqual(validPayload);
+    });
+
+    it('should reject invalid JSON body', () => {
+      const msg = {
+        content: Buffer.from('{not-json', 'utf-8'),
+        fields: {},
+        properties: {},
+      } as unknown as ConsumeMessage;
+
+      expect(() => parsePayload(msg)).toThrow('Invalid JSON in message body');
+    });
+
+    it('should reject missing or invalid schema properties (e.g. non-UUID fileId)', () => {
+      const msg = makeMessage({
+        ...validPayload,
+        fileId: 'not-a-uuid',
+      });
+
+      expect(() => parsePayload(msg)).toThrow(
+        /Missing or invalid payload properties/,
+      );
+    });
+
+    it('should reject objectKey with wrong tenant prefix or path traversal', () => {
+      const wrongPrefixMsg = makeMessage({
+        ...validPayload,
+        objectKey: `uploads/${validFileId}/data.ndjson`,
+      });
+      expect(() => parsePayload(wrongPrefixMsg)).toThrow(
+        `objectKey must start with "tenants/tenant-a/transactions/"`,
+      );
+
+      const traversalMsg = makeMessage({
+        ...validPayload,
+        objectKey: `tenants/tenant-a/transactions/../other/data.ndjson`,
+      });
+      expect(() => parsePayload(traversalMsg)).toThrow(
+        /Missing or invalid payload properties/,
+      );
+    });
+  });
+
+  describe('isFatalError', () => {
+    const checkFatal = (err: unknown): boolean =>
+      (
+        service as unknown as {
+          isFatalError: (error: unknown) => boolean;
+        }
+      ).isFatalError(err);
+
+    it('should treat AWS SDK v3 NoSuchKey, NoSuchBucket, and NotFound as fatal', () => {
+      expect(
+        checkFatal(
+          new NoSuchKey({
+            message: 'Missing key',
+            $metadata: { httpStatusCode: 404 },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        checkFatal(
+          new NoSuchBucket({
+            message: 'Missing bucket',
+            $metadata: { httpStatusCode: 404 },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        checkFatal(
+          new NotFound({
+            message: 'Not found',
+            $metadata: { httpStatusCode: 404 },
+          }),
+        ),
+      ).toBe(true);
+    });
+
+    it('should treat S3 403/404 metadata, SyntaxError, ZodError, and validation errors as fatal', () => {
+      expect(checkFatal(new SyntaxError('Unexpected token'))).toBe(true);
+      expect(checkFatal(new ZodError([]))).toBe(true);
+      expect(
+        checkFatal(
+          Object.assign(new Error('Access denied'), {
+            $metadata: { httpStatusCode: 403 },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        checkFatal(new Error('Missing or invalid payload properties')),
+      ).toBe(true);
+      expect(
+        checkFatal(
+          Object.assign(new Error('Validation error'), {
+            name: 'PrismaClientValidationError',
+          }),
+        ),
+      ).toBe(true);
+    });
+
+    it('should treat transient network errors and generic errors as non-fatal', () => {
+      expect(
+        checkFatal(
+          Object.assign(new Error('connect ECONNREFUSED'), {
+            code: 'ECONNREFUSED',
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        checkFatal(
+          Object.assign(new Error('connect ETIMEDOUT'), {
+            code: 'ETIMEDOUT',
+          }),
+        ),
+      ).toBe(false);
+      expect(checkFatal(new Error('Temporary database deadlock'))).toBe(false);
+    });
   });
 });

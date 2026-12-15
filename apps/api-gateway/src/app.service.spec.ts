@@ -1,4 +1,8 @@
-import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import type { AppLogger } from '@enterprise-sync/shared';
@@ -13,6 +17,7 @@ describe('AppService', () => {
   let publishMock: jest.Mock;
   let createPendingJobMock: jest.Mock;
   let deletePendingJobMock: jest.Mock;
+  let findJobByIdForTenantMock: jest.Mock;
 
   const uploadedFile: S3UploadResult = {
     status: 'accepted',
@@ -28,6 +33,7 @@ describe('AppService', () => {
     publishMock = jest.fn().mockResolvedValue(undefined);
     createPendingJobMock = jest.fn().mockResolvedValue({ created: true });
     deletePendingJobMock = jest.fn().mockResolvedValue(undefined);
+    findJobByIdForTenantMock = jest.fn().mockResolvedValue(null);
 
     const s3Client = { send: s3SendMock } as unknown as S3Client;
     const configService = {
@@ -39,6 +45,7 @@ describe('AppService', () => {
     const jobsRepository = {
       createPendingJob: createPendingJobMock,
       deletePendingJob: deletePendingJobMock,
+      findJobByIdForTenant: findJobByIdForTenantMock,
     } as unknown as JobsRepository;
     const logger = {
       log: jest.fn(),
@@ -55,14 +62,15 @@ describe('AppService', () => {
     );
   });
 
-  it('should persist pending job and publish SyncJobPayload to RabbitMQ', async () => {
-    await appService.processSyncTransaction(
+  it('should persist pending job, publish SyncJobPayload to RabbitMQ, and return jobId', async () => {
+    const jobId = await appService.processSyncTransaction(
       uploadedFile,
       uploadedFile.sha256,
       'corr-123',
       'tenant-a',
     );
 
+    expect(jobId).toBe(uploadedFile.fileId);
     expect(createPendingJobMock).toHaveBeenCalledWith(
       uploadedFile.fileId,
       'tenant-a',
@@ -105,6 +113,29 @@ describe('AppService', () => {
     );
   });
 
+  it('should rollback S3 object and rethrow if createPendingJob fails unexpectedly', async () => {
+    createPendingJobMock.mockRejectedValueOnce(
+      new Error('PG connection error'),
+    );
+
+    await expect(
+      appService.processSyncTransaction(
+        uploadedFile,
+        uploadedFile.sha256,
+        'corr-123',
+        'tenant-a',
+      ),
+    ).rejects.toThrow('PG connection error');
+
+    expect(publishMock).not.toHaveBeenCalled();
+    expect(s3SendMock).toHaveBeenCalledWith(
+      expect.any(DeleteObjectCommand),
+      expect.objectContaining({
+        abortSignal: expect.any(AbortSignal) as AbortSignal,
+      }),
+    );
+  });
+
   it('should rollback S3 object and delete pending job when RabbitMQ publish fails', async () => {
     publishMock.mockRejectedValueOnce(new Error('Broker down'));
 
@@ -124,5 +155,57 @@ describe('AppService', () => {
       }),
     );
     expect(deletePendingJobMock).toHaveBeenCalledWith(uploadedFile.fileId);
+  });
+
+  describe('getSyncJobStatus', () => {
+    it('should return explicit SyncJobStatusDto without internal columns', async () => {
+      const createdAt = new Date('2026-12-14T19:00:00.000Z');
+      const updatedAt = new Date('2026-12-14T19:01:00.000Z');
+      findJobByIdForTenantMock.mockResolvedValueOnce({
+        id: uploadedFile.fileId,
+        fileId: uploadedFile.fileId,
+        tenantId: 'tenant-a',
+        expectedHash: 'secret-internal-hash',
+        status: 'COMPLETED',
+        processedCount: 42,
+        skippedCount: 3,
+        createdAt,
+        updatedAt,
+      });
+
+      const result = await appService.getSyncJobStatus(
+        uploadedFile.fileId,
+        'tenant-a',
+      );
+
+      expect(findJobByIdForTenantMock).toHaveBeenCalledWith(
+        uploadedFile.fileId,
+        'tenant-a',
+      );
+      expect(result).toEqual({
+        jobId: uploadedFile.fileId,
+        status: 'COMPLETED',
+        processedCount: 42,
+        skippedCount: 3,
+        createdAt: '2026-12-14T19:00:00.000Z',
+        updatedAt: '2026-12-14T19:01:00.000Z',
+      });
+      expect(Object.keys(result).sort()).toEqual([
+        'createdAt',
+        'jobId',
+        'processedCount',
+        'skippedCount',
+        'status',
+        'updatedAt',
+      ]);
+    });
+
+    it('should throw NotFoundException when job does not exist or belongs to another tenant', async () => {
+      findJobByIdForTenantMock.mockResolvedValueOnce(null);
+
+      await expect(
+        appService.getSyncJobStatus(uploadedFile.fileId, 'tenant-b'),
+      ).rejects.toThrow(NotFoundException);
+    });
   });
 });
