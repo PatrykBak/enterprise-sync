@@ -72,6 +72,25 @@ services:
       <<: *healthcheck_defaults
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
 
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-transactions-bucket}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$S3_BUCKET_NAME"
+    networks:
+      - enterprise_sync_net
+    restart: "no"
+
 networks:
   enterprise_sync_net:
     driver: bridge

@@ -7,38 +7,21 @@ Shared TypeScript library used by `api-gateway` and `integration-worker`.
 | Export | Description |
 | --- | --- |
 | `AppLogger` | NestJS `ConsoleLogger` subclass that prefixes every message with the current correlation ID from `nestjs-cls`. |
+| `AppLoggerModule` | `@Global()` NestJS module providing and exporting `AppLogger`. |
+| `SyncJobPayload` | Shared event contract published by `api-gateway` and consumed by `integration-worker`. |
+| `CORRELATION_ID_REGEX` / `isValidCorrelationId` | Validation regex and guard for `x-correlation-id` values (`^[a-zA-Z0-9._-]{1,128}$`). |
+| `assertTransactionSyncTopology` | Shared amqplib helper asserting `integration.events`, `integration.events.dlx`, `tx-sync-jobs-v2`, `tx-sync-jobs-dlq`, and bindings. |
+| `INTEGRATION_EVENTS_EXCHANGE`, `INTEGRATION_EVENTS_DLX`, `TX_SYNC_QUEUE`, `TX_SYNC_DLQ`, `TX_SYNC_ROUTING_KEY` | RabbitMQ topology constants shared by publisher and consumer. |
 
-## AppLogger
+## AppLogger & AppLoggerModule
 
-`AppLogger` reads `correlationId` from the injected `ClsService` and prefixes string and object messages:
+`AppLogger` reads `correlationId` from the injected `ClsService` and prefixes string, `Error`, and object messages:
 
 ```text
 [Correlation-ID: 123e4567-e89b-12d3-a456-426614174000] Job completed successfully
 ```
 
-The `ClsService` and context arguments are optional, so the logger can also be constructed without a request/CLS scope (for example in interceptors or unit tests):
-
-```ts
-import { AppLogger } from '@enterprise-sync/shared';
-
-const logger = new AppLogger();
-logger.log('No correlation ID available');
-```
-
-Typical Nest usage:
-
-```ts
-import { AppLogger } from '@enterprise-sync/shared';
-
-@Injectable()
-export class MyService {
-  constructor(private readonly logger: AppLogger) {
-    this.logger.log('Service started');
-  }
-}
-```
-
-In both services `AppLogger` is registered as a Nest provider, so injection picks up the active `ClsService` automatically. When no correlation ID is present in the CLS context, messages are logged unchanged.
+Both `api-gateway` and `integration-worker` import `AppLoggerModule` in their root `AppModule` so injection picks up the global `ClsService` automatically without needing local wrapper modules. When no correlation ID is present in the CLS context, messages are logged unchanged.
 
 ## Build
 

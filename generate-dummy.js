@@ -52,20 +52,23 @@ async function run() {
 
     console.log(`[Success] Generated ${SIZE_IN_MB}MB dummy file.`);
     console.log(`[Hash] SHA256: ${fileHash}\n`);
-    console.log("1. Obtain JWT Access Token:");
+    console.log("1. Obtain JWT Access Token (tenant-a has admin role; tenant-b has read-only user role):");
     console.log(
-      'curl -X POST http://localhost:3000/auth/login -H "Content-Type: application/json" -d \'{"clientId":"admin-client","clientSecret":"dev-secret-token"}\'\n',
+      'curl -X POST http://localhost:3000/auth/login -H "Content-Type: application/json" -d \'{"clientId":"tenant-a","clientSecret":"dev-secret-token"}\'\n',
     );
-    console.log("2. Upload file using the received <ACCESS_TOKEN>:");
+    console.log("2. Upload file using the received <ACCESS_TOKEN> (tenantId comes from JWT):");
     console.log("curl -X POST http://localhost:3000/api/sync-transactions \\");
     console.log('  -H "Authorization: Bearer <ACCESS_TOKEN>" \\');
     console.log(
       '  -H "X-Correlation-ID: 123e4567-e89b-12d3-a456-426614174000" \\',
     );
-    console.log('  -H "X-Tenant-ID: test-tenant-1" \\');
     console.log(`  -H "X-Expected-Hash: ${fileHash}" \\`);
     console.log(
-      `  -F "file=@dummy-${SIZE_IN_MB}mb.ndjson;type=application/x-ndjson"`,
+      `  -F "file=@dummy-${SIZE_IN_MB}mb.ndjson;type=application/x-ndjson"\n`,
+    );
+    console.log("3. Check job status using the returned <JOB_ID>:");
+    console.log(
+      'curl http://localhost:3000/api/sync-transactions/<JOB_ID> -H "Authorization: Bearer <ACCESS_TOKEN>"',
     );
   } catch (err) {
     console.error("[Error] Failed to generate dummy file:", err.message);
