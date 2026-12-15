@@ -14,17 +14,15 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   const configService = app.get(ConfigService);
-  const corsOrigins = configService.get<string>('CORS_ORIGINS');
+  const rawCorsOrigins = configService.get<string>('CORS_ORIGINS');
+  const corsOrigins = (rawCorsOrigins ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter((origin) => origin.length > 0);
   app.enableCors(
-    corsOrigins && corsOrigins.trim().length > 0
-      ? {
-          origin: corsOrigins
-            .split(',')
-            .map((origin) => origin.trim())
-            .filter((origin) => origin.length > 0),
-          credentials: true,
-        }
-      : undefined,
+    corsOrigins.length > 0
+      ? { origin: corsOrigins, credentials: true }
+      : { origin: false },
   );
 
   app.useGlobalPipes(

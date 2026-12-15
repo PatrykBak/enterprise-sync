@@ -25,6 +25,9 @@ export class AuthService {
       this.configService.get<string>('EXPECTED_CLIENT_ID') ?? 'admin-client';
     const expectedSecret =
       this.configService.getOrThrow<string>('DEV_SECRET_TOKEN');
+    const expectedUserSecret =
+      this.configService.get<string>('DEV_USER_SECRET_TOKEN') ??
+      'dev-user-secret-token';
 
     const clients: ClientRecord[] = [
       {
@@ -41,7 +44,7 @@ export class AuthService {
       },
       {
         clientId: 'tenant-b',
-        clientSecret: expectedSecret,
+        clientSecret: expectedUserSecret,
         tenantId: 'tenant-b',
         role: 'user',
       },

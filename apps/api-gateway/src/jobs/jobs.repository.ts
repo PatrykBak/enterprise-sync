@@ -99,11 +99,15 @@ export class JobsRepository implements OnModuleDestroy {
     }
   }
 
-  async deletePendingJob(jobId: string): Promise<void> {
+  async ping(): Promise<void> {
+    await this.pool.query('SELECT 1');
+  }
+
+  async deletePendingJob(jobId: string, tenantId: string): Promise<void> {
     await this.pool.query(
       `DELETE FROM "IntegrationJob"
-       WHERE id = $1 AND status = 'PENDING'`,
-      [jobId],
+       WHERE id = $1 AND "tenantId" = $2 AND status = 'PENDING'`,
+      [jobId, tenantId],
     );
   }
 

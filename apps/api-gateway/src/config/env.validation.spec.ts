@@ -45,21 +45,37 @@ describe('Gateway validateEnv', () => {
     expect(() => validateEnv({ ...validEnv, RABBITMQ_PORT: 'abc' })).toThrow();
   });
 
-  it('should enforce JWT_SECRET >= 32 characters in production', () => {
+  it('should enforce JWT_SECRET >= 32 characters and DEV_USER_SECRET_TOKEN in production', () => {
     expect(() =>
       validateEnv({
         ...validEnv,
         NODE_ENV: 'production',
         JWT_SECRET: 'short-dev-jwt-secret-key',
+        DEV_USER_SECRET_TOKEN: 'prod-user-secret-token',
       }),
     ).toThrow(/32 characters in production/);
+
+    expect(() =>
+      validateEnv({
+        ...validEnv,
+        NODE_ENV: 'production',
+        JWT_SECRET: 'enterprise-sync-jwt-secret-key-change-in-production',
+      }),
+    ).toThrow(/DEV_USER_SECRET_TOKEN is required in production/);
 
     const prodValid = validateEnv({
       ...validEnv,
       NODE_ENV: 'production',
       JWT_SECRET: 'enterprise-sync-jwt-secret-key-change-in-production',
+      DEV_USER_SECRET_TOKEN: 'prod-user-secret-token',
     });
     expect(prodValid.NODE_ENV).toBe('production');
+    expect(prodValid.DEV_USER_SECRET_TOKEN).toBe('prod-user-secret-token');
+  });
+
+  it('should default DEV_USER_SECRET_TOKEN in development/test when omitted', () => {
+    const parsed = validateEnv(validEnv);
+    expect(parsed.DEV_USER_SECRET_TOKEN).toBe('dev-user-secret-token');
   });
 
   it('should require non-empty S3 credentials even when AWS keys are empty strings', () => {

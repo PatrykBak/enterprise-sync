@@ -21,6 +21,7 @@ describe('HttpExceptionFilter (AllExceptionsFilter)', () => {
     headersSent?: boolean;
     headers?: Record<string, string>;
     user?: { tenantId?: string };
+    url?: string;
   }): ArgumentsHost => {
     jsonMock = jest.fn<void, [unknown]>();
     statusMock = jest.fn().mockReturnValue({ json: jsonMock });
@@ -32,7 +33,7 @@ describe('HttpExceptionFilter (AllExceptionsFilter)', () => {
 
     const request = {
       method: 'POST',
-      url: '/api/sync-transactions',
+      url: overrides?.url ?? '/api/sync-transactions',
       headers: overrides?.headers ?? {},
       user: overrides?.user,
     };
@@ -101,11 +102,12 @@ describe('HttpExceptionFilter (AllExceptionsFilter)', () => {
   });
 
   it('should preserve structured JSON payload for 503 readiness responses', () => {
-    const host = createHost();
+    const host = createHost({ url: '/health/readiness' });
     const readinessPayload = {
       status: 'error',
       details: {
         rabbitmq: false,
+        database: true,
         redis: true,
       },
       timestamp: '2026-12-14T20:00:00.000Z',
@@ -117,11 +119,15 @@ describe('HttpExceptionFilter (AllExceptionsFilter)', () => {
     expect(jsonMock).toHaveBeenCalledWith(readinessPayload);
   });
 
-  it('should format non-readiness 503 exceptions with standard error envelope', () => {
+  it('should mask non-readiness 503 exceptions as Internal server error', () => {
     const host = createHost();
 
     filter.catch(
-      new ServiceUnavailableException('Broker temporarily unavailable'),
+      new ServiceUnavailableException({
+        statusCode: 503,
+        message: 'Broker temporarily unavailable',
+        details: { internal: 'leak' },
+      }),
       host,
     );
 
@@ -129,7 +135,7 @@ describe('HttpExceptionFilter (AllExceptionsFilter)', () => {
     expect(jsonMock).toHaveBeenCalledWith(
       expect.objectContaining({
         statusCode: 503,
-        error: 'Broker temporarily unavailable',
+        error: 'Internal server error',
         correlationId: 'cls-corr-123',
       }),
     );

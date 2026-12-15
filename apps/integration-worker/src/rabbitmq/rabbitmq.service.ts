@@ -15,6 +15,7 @@ import type { LockResult } from '../redis/redis.types';
 import {
   AppLogger,
   TX_SYNC_QUEUE,
+  TENANT_ID_REGEX,
   assertTransactionSyncTopology,
   isValidCorrelationId,
   type SyncJobPayload,
@@ -42,7 +43,7 @@ export class RabbitMQConsumerService
   private connection: ChannelModel | null = null;
   private channel: ConfirmChannel | null = null;
   private consumerTag: string | null = null;
-  private isProcessing = false;
+  private inFlightCount = 0;
   private isShuttingDown = false;
   private isChannelClosed = true;
   private isConnecting = false;
@@ -71,6 +72,7 @@ export class RabbitMQConsumerService
     return (
       this.connection !== null &&
       this.channel !== null &&
+      this.consumerTag !== null &&
       !this.isChannelClosed &&
       !this.isShuttingDown
     );
@@ -84,7 +86,13 @@ export class RabbitMQConsumerService
 
     try {
       await this.connectWithRetry();
+      if (this.isShuttingDown) {
+        return;
+      }
       await this.setupTopology();
+      if (this.isShuttingDown) {
+        return;
+      }
       await this.startConsuming();
       this.reconnectAttempts = 0;
     } finally {
@@ -171,11 +179,11 @@ export class RabbitMQConsumerService
       this.logger.warn('Connection closed');
       if (this.connection === activeConnection) {
         this.connection = null;
+        this.channel = null;
+        this.isChannelClosed = true;
+        this.consumerTag = null;
+        this.scheduleReconnect();
       }
-      this.channel = null;
-      this.isChannelClosed = true;
-      this.consumerTag = null;
-      this.scheduleReconnect();
     });
 
     const activeChannel = await activeConnection.createConfirmChannel();
@@ -249,11 +257,18 @@ export class RabbitMQConsumerService
       return;
     }
 
-    this.isProcessing = true;
+    this.inFlightCount += 1;
     const streamWrapper: { stream: Readable | null } = { stream: null };
-    let jobId: string | null = null;
+    const {
+      payload,
+      parseError,
+      correlationId,
+      fallbackJobId,
+      fallbackTenantId,
+    } = this.extractPayloadAndCorrelationId(msg);
+    let jobId: string | null = fallbackJobId;
     let expectedHash: string | null = null;
-    let tenantId: string | null = null;
+    let tenantId: string | null = fallbackTenantId;
     let lockToken: string | null = null;
     let isCompleted = false;
 
@@ -268,9 +283,6 @@ export class RabbitMQConsumerService
         );
       }
     };
-
-    const { payload, parseError, correlationId } =
-      this.extractPayloadAndCorrelationId(msg);
 
     const resolveBucket = (candidateBucket?: string): string => {
       const trimmed = candidateBucket?.trim();
@@ -288,7 +300,10 @@ export class RabbitMQConsumerService
         `Duplicate job detected for tenant=${dupPayload.tenantId}, hash=${dupPayload.expectedHash} (existingJobId=${existingJobId ?? 'unknown'}). Closing duplicate ${dupPayload.jobId} and removing redundant S3 object ${dupPayload.objectKey}.`,
       );
 
-      await this.databaseService.closeDuplicateJob(dupPayload.jobId);
+      await this.databaseService.closeDuplicateJob(
+        dupPayload.jobId,
+        dupPayload.tenantId,
+      );
 
       try {
         await this.s3ReaderService.deleteObject(
@@ -500,7 +515,7 @@ export class RabbitMQConsumerService
           `Failed to release lock in finally block: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
         );
       }
-      this.isProcessing = false;
+      this.inFlightCount = Math.max(0, this.inFlightCount - 1);
 
       const s3Stream = streamWrapper.stream;
       if (s3Stream && !s3Stream.destroyed) {
@@ -513,21 +528,31 @@ export class RabbitMQConsumerService
     payload: SyncJobPayload | null;
     parseError: Error | null;
     correlationId: string;
+    fallbackJobId: string | null;
+    fallbackTenantId: string | null;
   } {
     const headerCorrelationId = extractCorrelationIdFromHeaders(
       msg.properties.headers as Record<string, unknown> | undefined,
     );
 
     let rawCorrelationId: unknown;
+    let fallbackJobId: string | null = null;
+    let fallbackTenantId: string | null = null;
     try {
       const rawParsed = JSON.parse(msg.content.toString('utf-8')) as unknown;
-      if (
-        typeof rawParsed === 'object' &&
-        rawParsed !== null &&
-        'correlationId' in rawParsed
-      ) {
-        rawCorrelationId = (rawParsed as { correlationId: unknown })
-          .correlationId;
+      if (typeof rawParsed === 'object' && rawParsed !== null) {
+        const rawObj = rawParsed as Record<string, unknown>;
+        rawCorrelationId = rawObj.correlationId;
+
+        const uuidResult = z.string().uuid().safeParse(rawObj.jobId);
+        const tenantResult = z
+          .string()
+          .regex(TENANT_ID_REGEX)
+          .safeParse(rawObj.tenantId);
+        if (uuidResult.success && tenantResult.success) {
+          fallbackJobId = uuidResult.data;
+          fallbackTenantId = tenantResult.data;
+        }
       }
     } catch {
       rawCorrelationId = undefined;
@@ -553,7 +578,13 @@ export class RabbitMQConsumerService
     const correlationId =
       headerCorrelationId ?? payloadCorrelationId ?? randomUUID();
 
-    return { payload, parseError, correlationId };
+    return {
+      payload,
+      parseError,
+      correlationId,
+      fallbackJobId: payload?.jobId ?? fallbackJobId,
+      fallbackTenantId: payload?.tenantId ?? fallbackTenantId,
+    };
   }
 
   private parseAndValidatePayload(msg: ConsumeMessage): SyncJobPayload {
@@ -572,7 +603,7 @@ export class RabbitMQConsumerService
       bucket: z.string().optional(),
       expectedHash: z.string().min(1, 'expectedHash is required'),
       correlationId: z.string().min(1, 'correlationId is required'),
-      tenantId: z.string().min(1, 'tenantId is required'),
+      tenantId: z.string().regex(TENANT_ID_REGEX, 'tenantId format is invalid'),
       messageId: z.string().optional(),
       uploadedAt: z.string().optional(),
     });
@@ -583,10 +614,12 @@ export class RabbitMQConsumerService
       throw new Error(`Missing or invalid payload properties: ${issues}`);
     }
 
-    const expectedPrefix = `tenants/${result.data.tenantId}/transactions/`;
+    const expectedPrefix = `tenants/${result.data.tenantId}/transactions/${result.data.jobId}/`;
     if (
       !result.data.objectKey.startsWith(expectedPrefix) ||
-      result.data.objectKey.includes('..')
+      result.data.objectKey.length <= expectedPrefix.length ||
+      result.data.objectKey.includes('..') ||
+      result.data.objectKey.includes('\\')
     ) {
       throw new Error(
         `Missing or invalid payload properties: objectKey must start with "${expectedPrefix}"`,
@@ -632,7 +665,6 @@ export class RabbitMQConsumerService
         error.name === 'NoSuchKey' ||
         error.name === 'NoSuchBucket' ||
         error.name === 'NotFound' ||
-        error.message.includes('404') ||
         error.message.includes('NotFound') ||
         error.message.includes('NoSuchKey')
       ) {
@@ -740,14 +772,17 @@ export class RabbitMQConsumerService
   private async waitForCurrentProcessing(): Promise<void> {
     const startTime = Date.now();
 
-    while (this.isProcessing && Date.now() - startTime < SHUTDOWN_TIMEOUT_MS) {
+    while (
+      this.inFlightCount > 0 &&
+      Date.now() - startTime < SHUTDOWN_TIMEOUT_MS
+    ) {
       this.logger.log('Waiting for current message processing to complete...');
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 100);
       });
     }
 
-    if (this.isProcessing) {
+    if (this.inFlightCount > 0) {
       this.logger.warn(
         'Timeout reached while waiting for processing to complete, forcing shutdown',
       );

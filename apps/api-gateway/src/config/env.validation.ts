@@ -27,6 +27,11 @@ export const gatewayEnvSchema = z
     MINIO_ROOT_USER: z.string().optional(),
     MINIO_ROOT_PASSWORD: z.string().optional(),
     DEV_SECRET_TOKEN: nonEmptyTrimmed('DEV_SECRET_TOKEN'),
+    DEV_USER_SECRET_TOKEN: z
+      .string()
+      .trim()
+      .min(1, 'DEV_USER_SECRET_TOKEN must not be empty')
+      .optional(),
     JWT_SECRET: z
       .string()
       .trim()
@@ -40,6 +45,14 @@ export const gatewayEnvSchema = z
         code: z.ZodIssueCode.custom,
         path: ['JWT_SECRET'],
         message: 'JWT_SECRET must be at least 32 characters in production',
+      });
+    }
+
+    if (env.NODE_ENV === 'production' && !env.DEV_USER_SECRET_TOKEN) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['DEV_USER_SECRET_TOKEN'],
+        message: 'DEV_USER_SECRET_TOKEN is required in production',
       });
     }
 
@@ -78,5 +91,9 @@ export function validateEnv(config: Record<string, unknown>): GatewayEnv {
     throw new Error(`Gateway environment validation failed: ${details}`);
   }
 
-  return result.data;
+  return {
+    ...result.data,
+    DEV_USER_SECRET_TOKEN:
+      result.data.DEV_USER_SECRET_TOKEN ?? 'dev-user-secret-token',
+  };
 }

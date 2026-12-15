@@ -103,15 +103,23 @@ describe('JobsRepository', () => {
     expect(result).toBeNull();
   });
 
-  it('should delete only PENDING job during rollback', async () => {
+  it('should delete only PENDING job scoped to tenantId during rollback', async () => {
     mockQuery.mockResolvedValueOnce({ rowCount: 1 });
 
-    await repository.deletePendingJob('job-123');
+    await repository.deletePendingJob('job-123', 'tenant-a');
 
     expect(mockQuery).toHaveBeenCalledWith(
-      expect.stringContaining("status = 'PENDING'"),
-      ['job-123'],
+      expect.stringContaining('AND "tenantId" = $2'),
+      ['job-123', 'tenant-a'],
     );
+  });
+
+  it('should execute SELECT 1 on ping', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
+
+    await repository.ping();
+
+    expect(mockQuery).toHaveBeenCalledWith('SELECT 1');
   });
 
   it('should close pg.Pool on module destroy', async () => {

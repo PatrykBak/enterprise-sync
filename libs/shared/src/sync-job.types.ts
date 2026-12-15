@@ -10,6 +10,7 @@ export interface SyncJobPayload {
 }
 
 export const CORRELATION_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
+export const TENANT_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
 
 export function isValidCorrelationId(value: unknown): value is string {
   return typeof value === 'string' && CORRELATION_ID_REGEX.test(value.trim());

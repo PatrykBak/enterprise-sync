@@ -152,7 +152,10 @@ describe('AppService', () => {
         abortSignal: expect.any(AbortSignal) as AbortSignal,
       }),
     );
-    expect(deletePendingJobMock).toHaveBeenCalledWith(uploadedFile.jobId);
+    expect(deletePendingJobMock).toHaveBeenCalledWith(
+      uploadedFile.jobId,
+      'tenant-a',
+    );
   });
 
   describe('getSyncJobStatus', () => {

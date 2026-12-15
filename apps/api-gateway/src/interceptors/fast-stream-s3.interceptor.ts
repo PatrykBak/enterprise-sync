@@ -193,6 +193,10 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
     expectedHash: string,
     tenantId: string,
   ): Promise<S3UploadResult> {
+    if (req.destroyed || req.readableEnded) {
+      throw new BadRequestException('Request stream is already closed.');
+    }
+
     return new Promise((resolve, reject) => {
       const bb = busboy({
         headers: req.headers,
@@ -200,10 +204,18 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       });
 
       let isFileDetected = false;
+      let aborted = false;
       let settled = false;
       let uploadTask: Upload | undefined;
       let uploadObjectKey = 'unknown';
       let activePassThrough: PassThrough | undefined;
+
+      const stopBusboy = () => {
+        req.unpipe(bb);
+        if (!bb.destroyed) {
+          bb.destroy();
+        }
+      };
 
       const cleanupListeners = () => {
         req.off('close', onReqClose);
@@ -225,6 +237,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       };
 
       const cleanupFailedUpload = async () => {
+        stopBusboy();
         await this.safeAbortUpload(uploadTask, uploadObjectKey);
         await this.safeDeleteObject(uploadObjectKey);
       };
@@ -236,7 +249,8 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         this.logger.warn(
           'Client closed HTTP connection before upload completed. Terminating upload...',
         );
-        req.unpipe(bb);
+        aborted = true;
+        stopBusboy();
         const abortErr = new BadRequestException(
           'Connection closed by the client.',
         );
@@ -251,7 +265,8 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
 
       const onReqError = (err: Error) => {
         this.logger.error('Request stream error during upload', err.stack);
-        req.unpipe(bb);
+        aborted = true;
+        stopBusboy();
         const streamErr = new BadRequestException('Request stream error.');
         if (activePassThrough && !activePassThrough.destroyed) {
           activePassThrough.destroy(streamErr);
@@ -266,18 +281,11 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       req.on('error', onReqError);
 
       bb.on('file', (_name, fileStream, info) => {
-        if (isFileDetected) {
-          // Busboy stalls multipart parsing unless unwanted file streams are drained.
-          fileStream.resume();
-          return;
-        }
-
         isFileDetected = true;
         const { filename, mimeType } = info;
 
         if (!this.ALLOWED_MIME_TYPES.includes(mimeType)) {
           fileStream.resume();
-          req.unpipe(bb);
           finishReject(
             new BadRequestException(
               `Invalid file type: ${mimeType}. Allowed types: ${this.ALLOWED_MIME_TYPES.join(
@@ -285,6 +293,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
               )}`,
             ),
           );
+          stopBusboy();
           return;
         }
 
@@ -319,6 +328,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         const uploadPromise = uploadTask.done();
         // Immediately destroy passThrough on early S3 failure so pipeline() unblocks instead of deadlocking on backpressure.
         uploadPromise.catch((uploadErr: unknown) => {
+          stopBusboy();
           const err =
             uploadErr instanceof Error
               ? uploadErr
@@ -335,7 +345,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
         );
 
         fileStream.on('limit', () => {
-          req.unpipe(bb);
+          stopBusboy();
           fileStream.resume();
           const limitErr = new PayloadTooLargeException(
             `File exceeded the allowed size limit (${MAX_FILE_SIZE_BYTES} bytes).`,
@@ -359,7 +369,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       });
 
       bb.on('close', () => {
-        if (!isFileDetected && !settled) {
+        if (!aborted && !isFileDetected && !settled) {
           finishReject(
             new BadRequestException('No file found in the request.'),
           );
@@ -371,7 +381,8 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           'Busboy parsing error. Terminating upload...',
           err.stack,
         );
-        req.unpipe(bb);
+        aborted = true;
+        stopBusboy();
         const parseErr = new BadRequestException(
           'Invalid multipart upload payload.',
         );

@@ -26,6 +26,9 @@ model IntegrationJob {
   transactions TransactionLog[]
 
   @@index([tenantId, createdAt])
+  // Partial unique index "IntegrationJob_tenantId_expectedHash_active_key" on ("tenantId", "expectedHash")
+  // WHERE "expectedHash" IS NOT NULL AND status IN ('PENDING', 'PROCESSING', 'COMPLETED')
+  // is defined manually in prisma/migrations/20261214000000_init/migration.sql (unsupported natively by Prisma schema).
 }
 
 model TransactionLog {

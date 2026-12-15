@@ -70,8 +70,20 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     this.isConnecting = true;
 
     try {
-      await this.connectWithRetry();
-      await this.setupChannel();
+      if (!this.connection) {
+        await this.connectWithRetry();
+      }
+      try {
+        await this.setupChannel();
+      } catch (err) {
+        const conn = this.connection;
+        this.connection = undefined;
+        this.channel = undefined;
+        if (conn) {
+          await conn.close().catch(() => undefined);
+        }
+        throw err;
+      }
       this.reconnectAttempts = 0;
     } finally {
       this.isConnecting = false;
@@ -124,7 +136,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       vhost && vhost !== '/'
         ? `/${encodeURIComponent(vhost.replace(/^\//, ''))}`
         : '';
-    const url = `amqp://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}${vhostPart}`;
+    const url = `amqp://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}${vhostPart}?heartbeat=30`;
 
     this.logger.log(`Connecting to RabbitMQ at ${host}:${port}`);
 
@@ -133,7 +145,6 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         this.connection = await connect(url, {
-          heartbeat: 30,
           timeout: 10000,
         });
         break;
@@ -188,17 +199,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
       }
       this.pendingReturns.clear();
       if (!this.isShuttingDown) {
-        if (this.connection) {
-          void this.setupChannel().catch((err: unknown) => {
-            this.logger.error(
-              'Failed to recreate RabbitMQ channel after close',
-              err instanceof Error ? err.stack : String(err),
-            );
-            this.scheduleReconnect();
-          });
-        } else {
-          this.scheduleReconnect();
-        }
+        this.scheduleReconnect();
       }
     });
     channel.on('return', (returnedMsg: unknown) => {

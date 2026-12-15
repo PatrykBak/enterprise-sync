@@ -8,7 +8,7 @@ import { z } from 'zod';
 const POSITIVE_DECIMAL_REGEX = /^\d{1,16}(\.\d{1,2})?$/;
 
 export const RawTransactionSchema = z.object({
-  transactionId: z.string().min(1),
+  transactionId: z.string().trim().min(1),
   amount: z
     .string()
     .trim()
@@ -59,7 +59,6 @@ export class TransactionProcessorService {
     const batchSize = this.resolveBatchSize();
     const buffer: Prisma.TransactionLogCreateManyInput[] = [];
     let lineNumber = 0;
-    let processedCount = 0;
     let skippedCount = 0;
 
     for await (const line of lines) {
@@ -98,7 +97,6 @@ export class TransactionProcessorService {
           await this.databaseService.saveTransactionsBatch(batch);
         const persisted =
           typeof inserted === 'number' ? inserted : batch.length;
-        processedCount += persisted;
         skippedCount += Math.max(0, batch.length - persisted);
       }
     }
@@ -108,9 +106,11 @@ export class TransactionProcessorService {
       buffer.length = 0;
       const inserted = await this.databaseService.saveTransactionsBatch(batch);
       const persisted = typeof inserted === 'number' ? inserted : batch.length;
-      processedCount += persisted;
       skippedCount += Math.max(0, batch.length - persisted);
     }
+
+    const processedCount =
+      await this.databaseService.countTransactionsByJobId(jobId);
 
     return { processedCount, skippedCount };
   }
@@ -146,15 +146,15 @@ export class TransactionProcessorService {
   }
 
   private maskAccount(account: string): string {
-    const trimmed = account.trim();
-    if (trimmed.length <= 8) {
+    const normalized = account.replace(/\s+/g, '');
+    if (normalized.length <= 8) {
       return '******';
     }
 
-    if (trimmed.length <= 11) {
-      return `******${trimmed.slice(-4)}`;
+    if (normalized.length <= 11) {
+      return `******${normalized.slice(-4)}`;
     }
 
-    return `${trimmed.slice(0, 2)}******${trimmed.slice(-4)}`;
+    return `${normalized.slice(0, 2)}******${normalized.slice(-4)}`;
   }
 }

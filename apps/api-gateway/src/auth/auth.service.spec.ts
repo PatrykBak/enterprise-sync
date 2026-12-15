@@ -13,7 +13,11 @@ describe('AuthService', () => {
     } as unknown as jest.Mocked<JwtService>;
 
     const configService = {
-      get: jest.fn().mockReturnValue('admin-client'),
+      get: jest.fn((key: string) => {
+        if (key === 'EXPECTED_CLIENT_ID') return 'admin-client';
+        if (key === 'DEV_USER_SECRET_TOKEN') return 'dev-user-secret-token';
+        return undefined;
+      }),
       getOrThrow: jest.fn().mockReturnValue('dev-secret-token'),
     } as unknown as ConfigService;
 
@@ -32,6 +36,29 @@ describe('AuthService', () => {
       tenantId: 'tenant-a',
       role: 'admin',
     });
+  });
+
+  it('should issue a user JWT token for tenant-b with DEV_USER_SECRET_TOKEN', () => {
+    const result = authService.login({
+      clientId: 'tenant-b',
+      clientSecret: 'dev-user-secret-token',
+    });
+
+    expect(result).toEqual({ accessToken: 'signed-jwt-token' });
+    expect(jwtService.sign).toHaveBeenCalledWith({
+      sub: 'tenant-b',
+      tenantId: 'tenant-b',
+      role: 'user',
+    });
+  });
+
+  it('should prevent tenant-b from authenticating with admin DEV_SECRET_TOKEN', () => {
+    expect(() =>
+      authService.login({
+        clientId: 'tenant-b',
+        clientSecret: 'dev-secret-token',
+      }),
+    ).toThrow(UnauthorizedException);
   });
 
   it('should throw UnauthorizedException for unknown clientId', () => {

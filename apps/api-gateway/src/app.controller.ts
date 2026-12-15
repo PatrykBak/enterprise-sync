@@ -10,7 +10,6 @@ import {
   UnauthorizedException,
   HttpCode,
   HttpStatus,
-  Headers,
   Req,
 } from '@nestjs/common';
 import type { Request } from 'express';
@@ -38,15 +37,10 @@ export class AppController {
   @UseInterceptors(FastStreamToS3Interceptor)
   async syncTransactions(
     @UploadedS3File() uploadedFile: S3UploadResult,
-    @Headers('x-expected-hash') expectedHash: string | undefined,
     @Req() req: Request,
   ): Promise<{ status: 'accepted'; jobId: string; correlationId: string }> {
     if (!uploadedFile) {
       throw new BadRequestException('File was not uploaded');
-    }
-
-    if (!expectedHash) {
-      throw new BadRequestException('Missing required header: X-Expected-Hash');
     }
 
     const user = req.user as JwtPayload | undefined;

@@ -163,7 +163,7 @@ describe('RabbitMQConsumerService', () => {
       }
     ).processMessage(msg);
 
-  it('should route message directly to DLQ when objectKey does not match tenant prefix', async () => {
+  it('should mark job FAILED and route message directly to DLQ when objectKey does not match tenant/jobId prefix', async () => {
     const msg = makeMessage({
       ...validPayload,
       objectKey: 'tenants/other-tenant/transactions/file/data.ndjson',
@@ -172,6 +172,12 @@ describe('RabbitMQConsumerService', () => {
     await invokeProcessMessage(msg);
 
     expect(acquireLockMock).not.toHaveBeenCalled();
+    expect(updateJobStatusMock).toHaveBeenCalledWith(
+      validJobId,
+      'tenant-a',
+      JobStatus.FAILED,
+      undefined,
+    );
     expect(nackMock).toHaveBeenCalledWith(msg, false, false);
   });
 
@@ -227,7 +233,7 @@ describe('RabbitMQConsumerService', () => {
 
     await invokeProcessMessage(msg);
 
-    expect(closeDuplicateJobMock).toHaveBeenCalledWith(validJobId);
+    expect(closeDuplicateJobMock).toHaveBeenCalledWith(validJobId, 'tenant-a');
     expect(deleteObjectMock).toHaveBeenCalledWith(
       'transactions-bucket',
       validPayload.objectKey,
@@ -254,6 +260,33 @@ describe('RabbitMQConsumerService', () => {
     const msg = makeMessage(validPayload, {
       'x-correlation-id': 'header-corr-nosuchkey',
     });
+
+    await invokeProcessMessage(msg);
+
+    expect(updateJobStatusMock).toHaveBeenCalledWith(
+      validJobId,
+      'tenant-a',
+      JobStatus.FAILED,
+      { expectedHash: validPayload.expectedHash },
+    );
+    expect(releaseLockMock).toHaveBeenCalledTimes(1);
+    expect(nackMock).toHaveBeenCalledWith(msg, false, false);
+  });
+
+  it('should requeue message without calling DB or S3 on Redis lock COLLISION', async () => {
+    acquireLockMock.mockResolvedValueOnce({ status: 'COLLISION' });
+    const msg = makeMessage(validPayload);
+
+    await invokeProcessMessage(msg);
+
+    expect(updateJobStatusMock).not.toHaveBeenCalled();
+    expect(getStreamMock).not.toHaveBeenCalled();
+    expect(nackMock).toHaveBeenCalledWith(msg, false, true);
+  });
+
+  it('should mark job FAILED and route to DLQ on transient failure when message is already redelivered', async () => {
+    getStreamMock.mockRejectedValueOnce(new Error('Temporary S3 timeout'));
+    const msg = makeMessage(validPayload, {}, true);
 
     await invokeProcessMessage(msg);
 
@@ -307,7 +340,7 @@ describe('RabbitMQConsumerService', () => {
         objectKey: `uploads/${validJobId}/data.ndjson`,
       });
       expect(() => parsePayload(wrongPrefixMsg)).toThrow(
-        `objectKey must start with "tenants/tenant-a/transactions/"`,
+        `objectKey must start with "tenants/tenant-a/transactions/${validJobId}/"`,
       );
 
       const traversalMsg = makeMessage({

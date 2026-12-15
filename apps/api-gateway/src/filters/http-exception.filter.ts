@@ -74,7 +74,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const exceptionResponse = exception.getResponse();
 
     // Preserve structured readiness probe payloads (e.g. 503 with dependency details).
+    const requestPath = request.url.split('?')[0];
     if (
+      requestPath === '/health/readiness' &&
       status === Number(HttpStatus.SERVICE_UNAVAILABLE) &&
       typeof exceptionResponse === 'object' &&
       exceptionResponse !== null &&
@@ -110,10 +112,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
       this.logger.warn(logMessage);
     }
 
-    // Never leak internal details for unexpected 500 errors.
+    // Never leak internal details for unexpected 5xx errors.
     const errorForResponse =
-      status >= Number(HttpStatus.INTERNAL_SERVER_ERROR) &&
-      status !== Number(HttpStatus.SERVICE_UNAVAILABLE)
+      status >= Number(HttpStatus.INTERNAL_SERVER_ERROR)
         ? 'Internal server error'
         : Array.isArray(errorMessages)
           ? errorMessages.join(', ')

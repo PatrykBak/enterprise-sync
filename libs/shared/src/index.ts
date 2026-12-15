@@ -11,6 +11,7 @@ export {
 export type { AmqpTopologyChannel } from './rabbitmq-topology.js';
 export {
   CORRELATION_ID_REGEX,
+  TENANT_ID_REGEX,
   isValidCorrelationId,
 } from './sync-job.types.js';
 export type { SyncJobPayload } from './sync-job.types.js';

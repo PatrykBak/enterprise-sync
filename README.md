@@ -52,7 +52,7 @@ The `start-dev.sh` script:
 
 1. Creates `.env` from `.env.example` when it does not exist.
 2. Starts PostgreSQL, Redis, RabbitMQ, MinIO, and the one-shot `minio-init` container with Docker Compose and waits until all health checks pass.
-3. Runs `prisma generate` and `prisma db push` (or use `pnpm --filter integration-worker prisma:migrate` to apply SQL migrations including the partial unique deduplication index).
+3. Runs `prisma generate` and `prisma migrate deploy` (`prisma:migrate`) to apply SQL migrations including the partial unique deduplication index.
 4. Builds `@enterprise-sync/shared`.
 5. Starts the shared watcher, `api-gateway`, and `integration-worker` in watch mode.
 
@@ -60,7 +60,7 @@ The script keeps running because both services run in watch mode. Use `Ctrl+C` t
 
 ### Storage bucket initialization
 
-`docker-compose.yml` includes a one-shot `minio-init` container (`minio/mc`) that waits until `minio` is healthy and automatically creates the bucket defined in `S3_BUCKET_NAME` (default `transactions-bucket`) via `mc mb --ignore-existing`. In production environments outside Docker Compose, ensure the bucket configured in `S3_BUCKET_NAME` already exists before starting the services.
+`docker-compose.yml` includes a one-shot `minio-init` container (`minio/minio`) that waits until `minio` is healthy and automatically creates the bucket defined in `S3_BUCKET_NAME` (default `transactions-bucket`) via `mc mb --ignore-existing`. In production environments outside Docker Compose, ensure the bucket configured in `S3_BUCKET_NAME` already exists before starting the services.
 
 ### PowerShell equivalent (Windows native)
 
@@ -214,10 +214,11 @@ Copy [`.env.example`](.env.example) to `.env` and adjust the values. Both servic
 | `BATCH_SIZE` | integration-worker | `1000` | Number of rows per `createMany` batch (`> 0`). |
 | `S3_ENDPOINT_URL` | both services | — | **Required.** MinIO / S3 endpoint. |
 | `S3_REGION` | both services | — | **Required.** S3 region identifier. |
-| `S3_BUCKET_NAME` | both services, `minio-init` | `transactions-bucket` | **Required.** Target bucket name. |
+| `S3_BUCKET_NAME` | both services, `minio-init` | — | **Required.** Target bucket name. |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | both services | empty | Standard AWS IAM credentials; fall back to `MINIO_ROOT_*`. |
-| `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | MinIO, `minio-init`, S3 fallback | `admin` / `password` | Required when `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` are omitted. |
-| `DEV_SECRET_TOKEN` | api-gateway | — | **Required.** Compared against `clientSecret`. |
+| `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | MinIO, `minio-init`, S3 fallback | from `.env.example` | Required when `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` are omitted. |
+| `DEV_SECRET_TOKEN` | api-gateway | — | **Required.** Compared against `clientSecret` for `tenant-a` (`admin`). |
+| `DEV_USER_SECRET_TOKEN` | api-gateway | `dev-user-secret-token` (required in production) | Compared against `clientSecret` for `tenant-b` (`user`). |
 | `JWT_SECRET` | api-gateway | — | **Required.** Min 16 chars (min 32 chars when `NODE_ENV=production`). |
 | `EXPECTED_CLIENT_ID` | api-gateway | `admin-client` | Optional admin client ID alias for `tenant-a`. |
 | `CORS_ORIGINS` | api-gateway | empty | Optional comma-separated list of allowed CORS origins. |

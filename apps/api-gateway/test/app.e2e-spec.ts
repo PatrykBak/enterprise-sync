@@ -22,12 +22,17 @@ describe('API Gateway (e2e)', () => {
   const computeSha256 = (content: string): string =>
     crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
 
-  const loginAs = async (clientId: string): Promise<string> => {
+  const loginAs = async (
+    clientId: string,
+    clientSecret = clientId === 'tenant-b'
+      ? process.env.DEV_USER_SECRET_TOKEN
+      : process.env.DEV_SECRET_TOKEN,
+  ): Promise<string> => {
     const response = await request(app.getHttpServer())
       .post('/auth/login')
       .send({
         clientId,
-        clientSecret: process.env.DEV_SECRET_TOKEN,
+        clientSecret,
       })
       .expect(200);
 
@@ -51,6 +56,7 @@ describe('API Gateway (e2e)', () => {
     process.env.AWS_SECRET_ACCESS_KEY ??= 'password';
     process.env.JWT_SECRET = 'super-secret-jwt-key-dev';
     process.env.DEV_SECRET_TOKEN = 'dev-secret-token';
+    process.env.DEV_USER_SECRET_TOKEN = 'dev-user-secret-token';
     process.env.EXPECTED_CLIENT_ID = 'client-test';
 
     s3Client = new S3Client({
@@ -113,16 +119,32 @@ describe('API Gateway (e2e)', () => {
 
   afterAll(async () => {
     if (app) {
-      await app.close();
+      try {
+        await app.close();
+      } catch (err) {
+        console.error('Error closing app:', err);
+      }
     }
     if (pgPool) {
-      await pgPool.end();
+      try {
+        await pgPool.end();
+      } catch (err) {
+        console.error('Error closing pgPool:', err);
+      }
     }
     if (rabbitChannel) {
-      await rabbitChannel.close();
+      try {
+        await rabbitChannel.close();
+      } catch (err) {
+        console.error('Error closing rabbitChannel:', err);
+      }
     }
     if (rabbitConnection) {
-      await rabbitConnection.close();
+      try {
+        await rabbitConnection.close();
+      } catch (err) {
+        console.error('Error closing rabbitConnection:', err);
+      }
     }
     if (redisClient) {
       try {
@@ -132,7 +154,11 @@ describe('API Gateway (e2e)', () => {
       }
     }
     if (s3Client) {
-      s3Client.destroy();
+      try {
+        s3Client.destroy();
+      } catch (err) {
+        console.error('Error destroying s3Client:', err);
+      }
     }
   }, 30_000);
 
@@ -144,7 +170,7 @@ describe('API Gateway (e2e)', () => {
         .expect({ status: 'ok' });
     });
 
-    it('/health/readiness (GET) should return 200 OK with RabbitMQ and Redis up', async () => {
+    it('/health/readiness (GET) should return 200 OK with RabbitMQ, PostgreSQL, and Redis up', async () => {
       const response = await request(app.getHttpServer())
         .get('/health/readiness')
         .expect(200);
@@ -153,6 +179,7 @@ describe('API Gateway (e2e)', () => {
         status: 'ok',
         details: {
           rabbitmq: true,
+          database: true,
           redis: true,
         },
       });
@@ -160,12 +187,20 @@ describe('API Gateway (e2e)', () => {
   });
 
   describe('Authentication & RBAC', () => {
-    it('/auth/login (POST) should reject invalid client secret with 401 Unauthorized', () => {
-      return request(app.getHttpServer())
+    it('/auth/login (POST) should reject invalid client secret and cross-tenant secret with 401 Unauthorized', async () => {
+      await request(app.getHttpServer())
         .post('/auth/login')
         .send({
           clientId: 'client-test',
           clientSecret: 'invalid-secret',
+        })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({
+          clientId: 'tenant-b',
+          clientSecret: process.env.DEV_SECRET_TOKEN,
         })
         .expect(401);
     });

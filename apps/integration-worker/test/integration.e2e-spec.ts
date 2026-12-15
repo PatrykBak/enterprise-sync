@@ -26,33 +26,37 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
   const TEST_TENANT_ID = 'test-tenant-001';
   const TEST_JOB_ID = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
   const TEST_CORRELATION_ID = 'corr-e2e-001';
-  const TEST_BUCKET = 'transactions-bucket';
+  const TEST_BUCKET = process.env.S3_BUCKET_NAME ?? 'transactions-bucket';
   const TEST_OBJECT_KEY = `tenants/${TEST_TENANT_ID}/transactions/${TEST_JOB_ID}/test-data.ndjson`;
 
   beforeAll(async () => {
-    process.env.DATABASE_URL =
+    process.env.DATABASE_URL ??=
       'postgresql://admin:password@localhost:5432/enterprise_db';
-    process.env.RABBITMQ_DEFAULT_USER = 'admin';
-    process.env.RABBITMQ_DEFAULT_PASS = 'password';
-    process.env.RABBITMQ_HOST = 'localhost';
-    process.env.RABBITMQ_PORT = '5672';
-    process.env.RABBITMQ_URL = 'amqp://admin:password@localhost:5672';
-    process.env.REDIS_HOST = 'localhost';
-    process.env.REDIS_PORT = '6379';
-    process.env.REDIS_PASSWORD = '';
-    process.env.REDIS_DB = '0';
-    process.env.S3_ENDPOINT_URL = 'http://localhost:9000';
-    process.env.S3_REGION = 'us-east-1';
-    process.env.MINIO_ROOT_USER = 'admin';
-    process.env.MINIO_ROOT_PASSWORD = 'password';
-    process.env.S3_BUCKET_NAME = TEST_BUCKET;
+    process.env.RABBITMQ_DEFAULT_USER ??= 'admin';
+    process.env.RABBITMQ_DEFAULT_PASS ??= 'password';
+    process.env.RABBITMQ_HOST ??= 'localhost';
+    process.env.RABBITMQ_PORT ??= '5672';
+    process.env.RABBITMQ_URL ??= `amqp://${encodeURIComponent(process.env.RABBITMQ_DEFAULT_USER)}:${encodeURIComponent(process.env.RABBITMQ_DEFAULT_PASS)}@${process.env.RABBITMQ_HOST}:${process.env.RABBITMQ_PORT}`;
+    process.env.REDIS_HOST ??= 'localhost';
+    process.env.REDIS_PORT ??= '6379';
+    process.env.REDIS_PASSWORD ??= '';
+    process.env.REDIS_DB ??= '0';
+    process.env.S3_ENDPOINT_URL ??= 'http://localhost:9000';
+    process.env.S3_REGION ??= 'eu-central-1';
+    process.env.AWS_ACCESS_KEY_ID ??= 'admin';
+    process.env.AWS_SECRET_ACCESS_KEY ??= 'password';
+    process.env.MINIO_ROOT_USER ??= process.env.AWS_ACCESS_KEY_ID;
+    process.env.MINIO_ROOT_PASSWORD ??= process.env.AWS_SECRET_ACCESS_KEY;
+    process.env.S3_BUCKET_NAME ??= TEST_BUCKET;
 
     s3Client = new S3Client({
-      region: 'us-east-1',
+      region: process.env.S3_REGION,
       endpoint: process.env.S3_ENDPOINT_URL,
       credentials: {
-        accessKeyId: 'admin',
-        secretAccessKey: 'password',
+        accessKeyId:
+          process.env.AWS_ACCESS_KEY_ID || process.env.MINIO_ROOT_USER,
+        secretAccessKey:
+          process.env.AWS_SECRET_ACCESS_KEY || process.env.MINIO_ROOT_PASSWORD,
       },
       forcePathStyle: true,
       requestChecksumCalculation: 'WHEN_REQUIRED',
@@ -85,40 +89,76 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
     rabbitChannel = await rabbitConnection.createConfirmChannel();
 
     redisClient = new Redis({
-      host: 'localhost',
-      port: 6379,
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT),
+      db: Number(process.env.REDIS_DB),
     });
   }, 120_000);
 
   afterAll(async () => {
-    try {
-      if (app) {
+    if (app) {
+      try {
         await app.close();
+      } catch (cleanupError: unknown) {
+        console.error('Error closing app during E2E teardown:', cleanupError);
       }
-      if (prisma) {
+    }
+    if (prisma) {
+      try {
         await prisma.$disconnect();
+      } catch (cleanupError: unknown) {
+        console.error(
+          'Error disconnecting Prisma during E2E teardown:',
+          cleanupError,
+        );
       }
-      if (pgPool) {
+    }
+    if (pgPool) {
+      try {
         await pgPool.end();
+      } catch (cleanupError: unknown) {
+        console.error(
+          'Error closing pgPool during E2E teardown:',
+          cleanupError,
+        );
       }
-      if (rabbitChannel) {
+    }
+    if (rabbitChannel) {
+      try {
         await rabbitChannel.close();
+      } catch (cleanupError: unknown) {
+        console.error(
+          'Error closing rabbitChannel during E2E teardown:',
+          cleanupError,
+        );
       }
-      if (rabbitConnection) {
+    }
+    if (rabbitConnection) {
+      try {
         await rabbitConnection.close();
+      } catch (cleanupError: unknown) {
+        console.error(
+          'Error closing rabbitConnection during E2E teardown:',
+          cleanupError,
+        );
       }
-      if (redisClient) {
-        try {
-          await redisClient.quit();
-        } catch {
-          redisClient.disconnect();
-        }
+    }
+    if (redisClient) {
+      try {
+        await redisClient.quit();
+      } catch {
+        redisClient.disconnect();
       }
-      if (s3Client) {
+    }
+    if (s3Client) {
+      try {
         s3Client.destroy();
+      } catch (cleanupError: unknown) {
+        console.error(
+          'Error destroying s3Client during E2E teardown:',
+          cleanupError,
+        );
       }
-    } catch (cleanupError: unknown) {
-      console.error('Error during E2E teardown:', cleanupError);
     }
   }, 30_000);
 

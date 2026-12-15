@@ -132,8 +132,12 @@ export class S3ReaderService implements OnModuleInit, OnApplicationShutdown {
       streamErrors.push(err);
       rl.close();
     };
+    const onStreamAborted = () => {
+      onStreamError(new Error('S3 response stream aborted'));
+    };
 
     body.on('error', onStreamError);
+    body.on('aborted', onStreamAborted);
     rl.on('error', onStreamError);
 
     return {
@@ -157,8 +161,10 @@ export class S3ReaderService implements OnModuleInit, OnApplicationShutdown {
         } finally {
           // Always tear down listeners, readline, and the S3 body stream on early exit or error.
           body.off('error', onStreamError);
+          body.off('aborted', onStreamAborted);
           rl.off('error', onStreamError);
           rl.close();
+          body.on('error', () => {});
           body.destroy();
         }
       })(),

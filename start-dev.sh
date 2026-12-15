@@ -49,7 +49,7 @@ echo "Infrastructure is up and running."
 
 echo "Applying Prisma schema..."
 pnpm --filter "integration-worker" prisma:generate
-pnpm --filter "integration-worker" prisma:push
+pnpm --filter "integration-worker" prisma:migrate
 
 echo "Building shared library..."
 pnpm --filter "@enterprise-sync/shared" build

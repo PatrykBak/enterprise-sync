@@ -103,7 +103,10 @@ export class AppService {
 
       if (this.jobsRepository) {
         try {
-          await this.jobsRepository.deletePendingJob(uploadedFile.jobId);
+          await this.jobsRepository.deletePendingJob(
+            uploadedFile.jobId,
+            tenantId,
+          );
         } catch (dbErr: unknown) {
           this.logger.error(
             `Failed to delete pending job ${uploadedFile.jobId} during rollback:`,

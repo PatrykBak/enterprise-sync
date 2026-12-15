@@ -68,8 +68,11 @@ export class DatabaseService
   }
 
   async onApplicationShutdown(): Promise<void> {
-    await this.$disconnect();
-    await this.pool.end();
+    try {
+      await this.$disconnect();
+    } finally {
+      await this.pool.end();
+    }
   }
 
   async saveTransactionsBatch(
@@ -84,6 +87,12 @@ export class DatabaseService
       skipDuplicates: true,
     });
     return result.count;
+  }
+
+  async countTransactionsByJobId(jobId: string): Promise<number> {
+    return this.transactionLog.count({
+      where: { jobId },
+    });
   }
 
   async findActiveDuplicateJob(
@@ -104,10 +113,11 @@ export class DatabaseService
     });
   }
 
-  async closeDuplicateJob(jobId: string): Promise<void> {
+  async closeDuplicateJob(jobId: string, tenantId: string): Promise<void> {
     await this.integrationJob.updateMany({
       where: {
         id: jobId,
+        tenantId,
         status: { in: [JobStatus.PENDING, JobStatus.PROCESSING] },
       },
       data: { status: JobStatus.FAILED },
@@ -120,66 +130,47 @@ export class DatabaseService
     status: JobStatus,
     metadata?: JobStatusMetadata,
   ): Promise<void> {
-    const existing = await this.integrationJob.findUnique({
-      where: { id: jobId },
-      select: { status: true },
-    });
-
-    // Prevent redelivered or out-of-order messages from regressing a completed job.
-    if (existing?.status === JobStatus.COMPLETED) {
-      return;
-    }
-
-    const updateData: Prisma.IntegrationJobUpdateInput = {
-      status,
-      ...(metadata?.expectedHash !== undefined
-        ? { expectedHash: metadata.expectedHash }
-        : {}),
-      ...(metadata?.processedCount !== undefined
-        ? { processedCount: metadata.processedCount }
-        : {}),
-      ...(metadata?.skippedCount !== undefined
-        ? { skippedCount: metadata.skippedCount }
-        : {}),
-    };
-
-    const createData: Prisma.IntegrationJobCreateInput = {
-      id: jobId,
-      tenantId,
-      status,
-      ...(metadata?.expectedHash !== undefined
-        ? { expectedHash: metadata.expectedHash }
-        : {}),
-      ...(metadata?.processedCount !== undefined
-        ? { processedCount: metadata.processedCount }
-        : {}),
-      ...(metadata?.skippedCount !== undefined
-        ? { skippedCount: metadata.skippedCount }
-        : {}),
-    };
-
     try {
-      await this.integrationJob.upsert({
-        where: { id: jobId },
-        update: updateData,
-        create: createData,
-      });
+      await this.pool.query(
+        `INSERT INTO "IntegrationJob" (
+           id, "tenantId", "expectedHash", status, "processedCount", "skippedCount", "createdAt", "updatedAt"
+         )
+         VALUES ($1::uuid, $2, $3, $4::"JobStatus", COALESCE($5::int, 0), COALESCE($6::int, 0), NOW(), NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           status = EXCLUDED.status,
+           "expectedHash" = COALESCE($3, "IntegrationJob"."expectedHash"),
+           "processedCount" = COALESCE($5::int, "IntegrationJob"."processedCount"),
+           "skippedCount" = COALESCE($6::int, "IntegrationJob"."skippedCount"),
+           "updatedAt" = NOW()
+         WHERE "IntegrationJob"."tenantId" = $2
+           AND "IntegrationJob".status <> 'COMPLETED'`,
+        [
+          jobId,
+          tenantId,
+          metadata?.expectedHash ?? null,
+          status,
+          metadata?.processedCount ?? null,
+          metadata?.skippedCount ?? null,
+        ],
+      );
     } catch (error: unknown) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        const duplicate = metadata?.expectedHash
-          ? await this.findActiveDuplicateJob(
-              tenantId,
-              metadata.expectedHash,
-              jobId,
-            )
-          : null;
-        throw new DuplicateJobError(
-          `Active or completed job already exists for tenant=${tenantId}`,
-          duplicate?.id,
+      const isUniqueViolation =
+        (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002') ||
+        (error as { code?: string } | null)?.code === '23505';
+
+      if (isUniqueViolation && metadata?.expectedHash) {
+        const duplicate = await this.findActiveDuplicateJob(
+          tenantId,
+          metadata.expectedHash,
+          jobId,
         );
+        if (duplicate) {
+          throw new DuplicateJobError(
+            `Active or completed job already exists for tenant=${tenantId}`,
+            duplicate.id,
+          );
+        }
       }
       throw error;
     }

@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import {
   BadRequestException,
   ConflictException,
@@ -5,7 +6,7 @@ import {
   type ExecutionContext,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { lastValueFrom, of } from 'rxjs';
 import type { AppLogger } from '@enterprise-sync/shared';
 import type { JobsRepository } from '../jobs/jobs.repository';
@@ -14,10 +15,17 @@ import { FastStreamToS3Interceptor } from './fast-stream-s3.interceptor';
 describe('FastStreamToS3Interceptor', () => {
   let interceptor: FastStreamToS3Interceptor;
   let findActiveJobByHashMock: jest.Mock;
+  let s3SendMock: jest.SpyInstance;
 
   beforeEach(() => {
     findActiveJobByHashMock = jest.fn().mockResolvedValue(null);
-    const s3Client = { send: jest.fn() } as unknown as S3Client;
+    const s3Client = new S3Client({
+      region: 'eu-central-1',
+      credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+    });
+    s3SendMock = jest
+      .spyOn(s3Client, 'send')
+      .mockResolvedValue({ ETag: '"mock-etag"' } as never);
     const configService = {
       getOrThrow: jest.fn().mockReturnValue('transactions-bucket'),
     } as unknown as ConfigService;
@@ -107,6 +115,45 @@ describe('FastStreamToS3Interceptor', () => {
     const longName = `${'a'.repeat(150)}.ndjson`;
     expect(sanitizer.sanitizeFilename(longName).length).toBeLessThanOrEqual(
       100,
+    );
+  });
+
+  it('should reject upload with BadRequestException and delete S3 object on SHA-256 checksum mismatch', async () => {
+    const boundary = '----testboundary';
+    const body = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="file"; filename="tx.ndjson"',
+      'Content-Type: application/x-ndjson',
+      '',
+      '{"transactionId":"tx-1"}',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+
+    const reqStream = new PassThrough() as PassThrough & {
+      headers: Record<string, string>;
+      user: { sub: string; tenantId: string; role: string };
+      complete: boolean;
+    };
+    reqStream.headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      'x-expected-hash': '0'.repeat(64),
+    };
+    reqStream.user = { sub: 'tenant-a', tenantId: 'tenant-a', role: 'admin' };
+    reqStream.complete = true;
+
+    const context = {
+      switchToHttp: () => ({ getRequest: () => reqStream }),
+    } as unknown as ExecutionContext;
+    const next: CallHandler = { handle: () => of('ok') };
+
+    const uploadPromise = lastValueFrom(interceptor.intercept(context, next));
+    setImmediate(() => reqStream.end(body));
+
+    await expect(uploadPromise).rejects.toThrow(BadRequestException);
+    expect(s3SendMock).toHaveBeenCalledWith(
+      expect.any(DeleteObjectCommand),
+      expect.anything(),
     );
   });
 });

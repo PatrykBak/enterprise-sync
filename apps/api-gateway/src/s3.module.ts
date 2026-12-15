@@ -52,6 +52,8 @@ function resolveNonEmptyCredential(
           requestHandler: {
             connectionTimeout: 5000,
             requestTimeout: 30000,
+            socketTimeout: 30000,
+            throwOnRequestTimeout: true,
           },
         });
       },

@@ -66,32 +66,20 @@ describe('AppController', () => {
       await expect(
         appController.syncTransactions(
           undefined as unknown as S3UploadResult,
-          'valid-hash',
           validRequest,
         ),
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should throw BadRequestException if x-expected-hash header is missing', async () => {
-      await expect(
-        appController.syncTransactions(validMockFile, undefined, validRequest),
-      ).rejects.toThrow(BadRequestException);
-    });
-
     it('should throw UnauthorizedException if authenticated tenant context is missing', async () => {
       await expect(
-        appController.syncTransactions(
-          validMockFile,
-          'valid-hash',
-          {} as Request,
-        ),
+        appController.syncTransactions(validMockFile, {} as Request),
       ).rejects.toThrow(UnauthorizedException);
     });
 
     it('should delegate to appService and return accepted status with jobId when request is valid', async () => {
       const result = await appController.syncTransactions(
         validMockFile,
-        'valid-hash',
         validRequest,
       );
 
@@ -115,11 +103,7 @@ describe('AppController', () => {
       );
 
       await expect(
-        appController.syncTransactions(
-          validMockFile,
-          'valid-hash',
-          validRequest,
-        ),
+        appController.syncTransactions(validMockFile, validRequest),
       ).rejects.toThrow(ServiceUnavailableException);
     });
   });

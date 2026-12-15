@@ -13,8 +13,13 @@ describe('TransactionProcessorService', () => {
   let databaseService: jest.Mocked<DatabaseService>;
 
   beforeEach(async () => {
+    let persistedCount = 0;
     const mockDatabaseService = {
-      saveTransactionsBatch: jest.fn().mockResolvedValue(undefined),
+      saveTransactionsBatch: jest.fn((batch: unknown[]) => {
+        persistedCount += batch.length;
+        return Promise.resolve(batch.length);
+      }),
+      countTransactionsByJobId: jest.fn(() => Promise.resolve(persistedCount)),
     };
 
     const mockAppLogger = {
@@ -189,6 +194,7 @@ describe('TransactionProcessorService', () => {
 
   it('should count duplicate rows skipped by saveTransactionsBatch in skippedCount', async () => {
     databaseService.saveTransactionsBatch.mockResolvedValueOnce(1);
+    databaseService.countTransactionsByJobId.mockResolvedValueOnce(1);
 
     const lines = [
       JSON.stringify({
@@ -236,8 +242,9 @@ describe('TransactionProcessorService', () => {
       expect(mask('12345678901')).toBe('******8901');
     });
 
-    it('should mask accounts of length >=12 preserving first 2 and last 4 chars', () => {
-      expect(mask('123456789012')).toBe('12******9012');
+    it('should normalize internal whitespace before evaluating length and masking', () => {
+      expect(mask('1234 5678')).toBe('******');
+      expect(mask('PL 1234 5678 9012 3456')).toBe('PL******3456');
     });
   });
 
