@@ -36,7 +36,7 @@ describe('JobsRepository', () => {
 
   it('should return active job record when matching tenantId and expectedHash exists', async () => {
     mockQuery.mockResolvedValueOnce({
-      rows: [{ id: 'job-123', fileId: 'job-123', status: 'PROCESSING' }],
+      rows: [{ id: 'job-123', status: 'PROCESSING' }],
     });
 
     const result = await repository.findActiveJobByHash(
@@ -46,7 +46,6 @@ describe('JobsRepository', () => {
 
     expect(result).toEqual({
       id: 'job-123',
-      fileId: 'job-123',
       status: 'PROCESSING',
     });
     expect(mockQuery).toHaveBeenCalledWith(
@@ -61,9 +60,7 @@ describe('JobsRepository', () => {
         Object.assign(new Error('duplicate'), { code: '23505' }),
       )
       .mockResolvedValueOnce({
-        rows: [
-          { id: 'existing-job-1', fileId: 'existing-job-1', status: 'PENDING' },
-        ],
+        rows: [{ id: 'existing-job-1', status: 'PENDING' }],
       });
 
     const result = await repository.createPendingJob(

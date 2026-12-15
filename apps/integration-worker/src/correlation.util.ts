@@ -2,13 +2,13 @@ import { ClsService } from 'nestjs-cls';
 import { randomUUID } from 'crypto';
 import { isValidCorrelationId } from '@enterprise-sync/shared';
 
-export interface AmqpClsInterceptorOptions {
+export interface CorrelationContextOptions {
   clsService: ClsService<Record<string, unknown>>;
   correlationId?: string;
 }
 
 export async function runWithCorrelationId<T>(
-  options: AmqpClsInterceptorOptions,
+  options: CorrelationContextOptions,
   callback: () => Promise<T>,
 ): Promise<T> {
   const { clsService, correlationId } = options;

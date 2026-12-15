@@ -9,15 +9,12 @@ import { ClsService } from 'nestjs-cls';
 import { connect, ConfirmChannel, ChannelModel } from 'amqplib';
 import {
   AppLogger,
+  INTEGRATION_EVENTS_EXCHANGE,
+  TX_SYNC_ROUTING_KEY,
   assertTransactionSyncTopology,
   type SyncJobPayload,
 } from '@enterprise-sync/shared';
 import { randomUUID } from 'crypto';
-
-export interface RabbitMQOptions {
-  exchange: string;
-  routingKey: string;
-}
 
 export class RabbitMQPublishException extends Error {
   constructor(
@@ -45,7 +42,6 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly configService: ConfigService,
-    private readonly options: RabbitMQOptions,
     private readonly clsService: ClsService,
     @Optional()
     private readonly logger: AppLogger = new AppLogger(
@@ -229,7 +225,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     await assertTransactionSyncTopology(channel);
 
     this.logger.log(
-      `Connected to RabbitMQ, created ConfirmChannel, and asserted topology for "${this.options.exchange}"`,
+      `Connected to RabbitMQ, created ConfirmChannel, and asserted topology for "${INTEGRATION_EVENTS_EXCHANGE}"`,
     );
   }
 
@@ -300,18 +296,18 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
 
     try {
       await this.publishWithTimeout(
-        this.options.exchange,
-        this.options.routingKey,
+        INTEGRATION_EVENTS_EXCHANGE,
+        TX_SYNC_ROUTING_KEY,
         buffer,
         resolvedCorrelationId,
         messageId,
         timeoutMs,
       );
     } catch (error: unknown) {
-      const fileId =
-        typeof payload.fileId === 'string' ? payload.fileId : 'unknown';
+      const jobId =
+        typeof payload.jobId === 'string' ? payload.jobId : 'unknown';
       this.logger.error(
-        `[CRITICAL] Failed to publish message to RabbitMQ (fileId=${fileId}, messageId=${messageId}, correlationId=${resolvedCorrelationId}): ${this.getErrorMessage(error)}`,
+        `[CRITICAL] Failed to publish message to RabbitMQ (jobId=${jobId}, messageId=${messageId}, correlationId=${resolvedCorrelationId}): ${this.getErrorMessage(error)}`,
       );
       throw error instanceof RabbitMQPublishException
         ? error

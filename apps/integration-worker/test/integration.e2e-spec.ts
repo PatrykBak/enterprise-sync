@@ -24,10 +24,10 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
   let redisClient: Redis;
 
   const TEST_TENANT_ID = 'test-tenant-001';
-  const TEST_FILE_ID = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+  const TEST_JOB_ID = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
   const TEST_CORRELATION_ID = 'corr-e2e-001';
   const TEST_BUCKET = 'transactions-bucket';
-  const TEST_OBJECT_KEY = `tenants/${TEST_TENANT_ID}/transactions/${TEST_FILE_ID}/test-data.ndjson`;
+  const TEST_OBJECT_KEY = `tenants/${TEST_TENANT_ID}/transactions/${TEST_JOB_ID}/test-data.ndjson`;
 
   beforeAll(async () => {
     process.env.DATABASE_URL =
@@ -136,14 +136,14 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
   });
 
   const waitForJobStatus = async (
-    fileId: string,
+    jobId: string,
     targetStatus: JobStatus,
     timeoutMs = 15_000,
   ) => {
     const startTime = Date.now();
     while (Date.now() - startTime < timeoutMs) {
-      const job = await prisma.integrationJob.findFirst({
-        where: { fileId },
+      const job = await prisma.integrationJob.findUnique({
+        where: { id: jobId },
       });
       if (job && job.status === targetStatus) {
         return job;
@@ -156,15 +156,14 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
   };
 
   const publishJob = async (
-    fileId: string,
+    jobId: string,
     objectKey: string,
     expectedHash: string,
     correlationId = TEST_CORRELATION_ID,
   ): Promise<void> => {
     await prisma.integrationJob.create({
       data: {
-        id: fileId,
-        fileId,
+        id: jobId,
         tenantId: TEST_TENANT_ID,
         expectedHash,
         status: JobStatus.PENDING,
@@ -172,7 +171,7 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
     });
 
     const payload = {
-      fileId,
+      jobId,
       objectKey,
       bucket: TEST_BUCKET,
       expectedHash,
@@ -264,10 +263,10 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
         }),
       );
 
-      await publishJob(TEST_FILE_ID, TEST_OBJECT_KEY, computedHash);
+      await publishJob(TEST_JOB_ID, TEST_OBJECT_KEY, computedHash);
 
       const completedJob = await waitForJobStatus(
-        TEST_FILE_ID,
+        TEST_JOB_ID,
         JobStatus.COMPLETED,
       );
 
@@ -277,7 +276,7 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
       expect(completedJob?.skippedCount).toBe(0);
 
       const transactionLogs = await prisma.transactionLog.findMany({
-        where: { jobId: TEST_FILE_ID },
+        where: { jobId: TEST_JOB_ID },
         orderBy: { transactionId: 'asc' },
       });
 
@@ -451,32 +450,32 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
     }, 20_000);
 
     it('should mark job FAILED and route message to tx-sync-jobs-dlq on missing S3 object (NoSuchKey)', async () => {
-      const missingFileId = 'e0eebc99-9c0b-4ef8-bb6d-6bb9bd380a55';
-      const missingKey = `tenants/${TEST_TENANT_ID}/transactions/${missingFileId}/missing.ndjson`;
+      const missingJobId = 'e0eebc99-9c0b-4ef8-bb6d-6bb9bd380a55';
+      const missingKey = `tenants/${TEST_TENANT_ID}/transactions/${missingJobId}/missing.ndjson`;
       const missingHash = crypto
         .createHash('sha256')
         .update('missing-file')
         .digest('hex');
 
       await publishJob(
-        missingFileId,
+        missingJobId,
         missingKey,
         missingHash,
         'corr-e2e-missing',
       );
 
-      const failedJob = await waitForJobStatus(missingFileId, JobStatus.FAILED);
+      const failedJob = await waitForJobStatus(missingJobId, JobStatus.FAILED);
       expect(failedJob?.status).toBe(JobStatus.FAILED);
 
       const dlqStart = Date.now();
-      let dlqMessageContent: { fileId?: string } | null = null;
+      let dlqMessageContent: { jobId?: string } | null = null;
       while (Date.now() - dlqStart < 10_000) {
         const dlqMsg = await rabbitChannel.get('tx-sync-jobs-dlq', {
           noAck: true,
         });
         if (dlqMsg) {
           dlqMessageContent = JSON.parse(dlqMsg.content.toString('utf-8')) as {
-            fileId?: string;
+            jobId?: string;
           };
           break;
         }
@@ -486,7 +485,7 @@ describe('IntegrationWorker E2E (Docker Compose)', () => {
       }
 
       expect(dlqMessageContent).not.toBeNull();
-      expect(dlqMessageContent?.fileId).toBe(missingFileId);
+      expect(dlqMessageContent?.jobId).toBe(missingJobId);
     }, 20_000);
   });
 

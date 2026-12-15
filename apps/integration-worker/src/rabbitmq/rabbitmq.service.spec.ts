@@ -31,10 +31,10 @@ describe('RabbitMQConsumerService', () => {
   let warnMock: jest.Mock;
   let errorMock: jest.Mock;
 
-  const validFileId = '11111111-1111-4111-8111-111111111111';
+  const validJobId = '11111111-1111-4111-8111-111111111111';
   const validPayload = {
-    fileId: validFileId,
-    objectKey: `tenants/tenant-a/transactions/${validFileId}/data.ndjson`,
+    jobId: validJobId,
+    objectKey: `tenants/tenant-a/transactions/${validJobId}/data.ndjson`,
     bucket: 'transactions-bucket',
     expectedHash: 'a'.repeat(64),
     correlationId: 'payload-corr-123',
@@ -196,8 +196,7 @@ describe('RabbitMQConsumerService', () => {
     await invokeProcessMessage(msg);
 
     expect(updateJobStatusMock).toHaveBeenCalledWith(
-      validFileId,
-      validFileId,
+      validJobId,
       'tenant-a',
       JobStatus.COMPLETED,
       {
@@ -207,7 +206,6 @@ describe('RabbitMQConsumerService', () => {
       },
     );
     expect(updateJobStatusMock).not.toHaveBeenCalledWith(
-      expect.anything(),
       expect.anything(),
       expect.anything(),
       JobStatus.FAILED,
@@ -229,7 +227,7 @@ describe('RabbitMQConsumerService', () => {
 
     await invokeProcessMessage(msg);
 
-    expect(closeDuplicateJobMock).toHaveBeenCalledWith(validFileId);
+    expect(closeDuplicateJobMock).toHaveBeenCalledWith(validJobId);
     expect(deleteObjectMock).toHaveBeenCalledWith(
       'transactions-bucket',
       validPayload.objectKey,
@@ -260,8 +258,7 @@ describe('RabbitMQConsumerService', () => {
     await invokeProcessMessage(msg);
 
     expect(updateJobStatusMock).toHaveBeenCalledWith(
-      validFileId,
-      validFileId,
+      validJobId,
       'tenant-a',
       JobStatus.FAILED,
       { expectedHash: validPayload.expectedHash },
@@ -293,10 +290,10 @@ describe('RabbitMQConsumerService', () => {
       expect(() => parsePayload(msg)).toThrow('Invalid JSON in message body');
     });
 
-    it('should reject missing or invalid schema properties (e.g. non-UUID fileId)', () => {
+    it('should reject missing or invalid schema properties (e.g. non-UUID jobId)', () => {
       const msg = makeMessage({
         ...validPayload,
-        fileId: 'not-a-uuid',
+        jobId: 'not-a-uuid',
       });
 
       expect(() => parsePayload(msg)).toThrow(
@@ -307,7 +304,7 @@ describe('RabbitMQConsumerService', () => {
     it('should reject objectKey with wrong tenant prefix or path traversal', () => {
       const wrongPrefixMsg = makeMessage({
         ...validPayload,
-        objectKey: `uploads/${validFileId}/data.ndjson`,
+        objectKey: `uploads/${validJobId}/data.ndjson`,
       });
       expect(() => parsePayload(wrongPrefixMsg)).toThrow(
         `objectKey must start with "tenants/tenant-a/transactions/"`,

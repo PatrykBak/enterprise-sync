@@ -5,7 +5,6 @@ import { AppLogger } from '@enterprise-sync/shared';
 
 export interface ActiveJobRecord {
   id: string;
-  fileId: string;
   status: 'PENDING' | 'PROCESSING' | 'COMPLETED';
 }
 
@@ -62,7 +61,7 @@ export class JobsRepository implements OnModuleDestroy {
     expectedHash: string,
   ): Promise<ActiveJobRecord | null> {
     const result = await this.pool.query<ActiveJobRecord>(
-      `SELECT id, "fileId", status
+      `SELECT id, status
        FROM "IntegrationJob"
        WHERE "tenantId" = $1
          AND "expectedHash" = $2
@@ -82,8 +81,8 @@ export class JobsRepository implements OnModuleDestroy {
   ): Promise<CreatePendingJobResult> {
     try {
       await this.pool.query(
-        `INSERT INTO "IntegrationJob" (id, "fileId", "tenantId", "expectedHash", status, "createdAt", "updatedAt")
-         VALUES ($1, $1, $2, $3, 'PENDING', NOW(), NOW())`,
+        `INSERT INTO "IntegrationJob" (id, "tenantId", "expectedHash", status, "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, 'PENDING', NOW(), NOW())`,
         [jobId, tenantId, expectedHash],
       );
       return { created: true };

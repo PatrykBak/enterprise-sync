@@ -1,6 +1,6 @@
 export interface SyncJobPayload {
   messageId?: string;
-  fileId: string;
+  jobId: string;
   objectKey: string;
   bucket?: string;
   expectedHash: string;

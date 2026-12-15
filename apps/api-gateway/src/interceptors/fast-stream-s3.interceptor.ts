@@ -288,9 +288,9 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           return;
         }
 
-        const fileId = randomUUID();
+        const jobId = randomUUID();
         const safeName = this.sanitizeFilename(filename);
-        uploadObjectKey = `tenants/${tenantId}/transactions/${fileId}/${safeName}`;
+        uploadObjectKey = `tenants/${tenantId}/transactions/${jobId}/${safeName}`;
 
         const hasher = createHash('sha256');
 
@@ -351,7 +351,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
           hasher,
           expectedHash,
           uploadObjectKey,
-          fileId,
+          jobId,
           cleanupFailedUpload,
           finishResolve,
           finishReject,
@@ -394,7 +394,7 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
     hasher: ReturnType<typeof createHash>,
     expectedHash: string,
     uploadObjectKey: string,
-    fileId: string,
+    jobId: string,
     cleanupFailedUpload: () => Promise<void>,
     finishResolve: (value: S3UploadResult) => void,
     finishReject: (error: Error) => void,
@@ -417,10 +417,8 @@ export class FastStreamToS3Interceptor implements NestInterceptor {
       );
 
       const result: S3UploadResult = {
-        status: 'accepted',
-        fileId,
+        jobId,
         sha256: calculatedHash,
-        message: 'File accepted and queued for processing',
         objectKey: uploadObjectKey,
       };
 

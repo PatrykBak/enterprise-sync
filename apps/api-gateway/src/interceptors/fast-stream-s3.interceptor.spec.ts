@@ -66,7 +66,6 @@ describe('FastStreamToS3Interceptor', () => {
     const validHash = 'A'.repeat(64);
     findActiveJobByHashMock.mockResolvedValueOnce({
       id: 'existing-job-id-1',
-      fileId: 'existing-job-id-1',
       status: 'COMPLETED',
     });
 

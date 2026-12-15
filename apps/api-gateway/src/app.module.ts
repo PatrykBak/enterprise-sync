@@ -1,6 +1,6 @@
-import { Module, OnModuleDestroy, Inject, Provider } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ConfigModule } from '@nestjs/config';
 import { ClsModule } from 'nestjs-cls';
 import { ThrottlerModule } from '@nestjs/throttler';
 import type { ThrottlerModuleOptions } from '@nestjs/throttler';
@@ -12,48 +12,14 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { HealthController } from './health.controller';
 import { S3Module } from './s3.module';
+import { RedisModule, THROTTLER_REDIS_CLIENT } from './redis.module';
 import { RabbitMQModule } from './rabbitmq.module';
 import { HttpExceptionFilter } from './filters/http-exception.filter';
-import { AppLogger, isValidCorrelationId } from '@enterprise-sync/shared';
+import { AppLoggerModule, isValidCorrelationId } from '@enterprise-sync/shared';
 import { AuthModule } from './auth/auth.module';
 import { JobsModule } from './jobs/jobs.module';
-import { THROTTLER_REDIS_CLIENT } from './throttler-redis.constants';
 import { validateEnv } from './config/env.validation';
 import { ResilientThrottlerGuard } from './guards/resilient-throttler.guard';
-
-const throttlerRedisProvider: Provider = {
-  provide: THROTTLER_REDIS_CLIENT,
-  inject: [ConfigService, AppLogger],
-  useFactory: (configService: ConfigService, logger: AppLogger) => {
-    const rawPassword = configService.get<string>('REDIS_PASSWORD');
-    const password =
-      rawPassword && rawPassword.trim().length > 0 ? rawPassword : undefined;
-
-    const client = new Redis({
-      host: configService.get<string>('REDIS_HOST', 'localhost'),
-      port: configService.get<number>('REDIS_PORT', 6379),
-      password,
-      db: configService.get<number>('REDIS_DB', 0),
-      connectTimeout: 5000,
-      commandTimeout: 3000,
-      retryStrategy: (times: number): number => Math.min(times * 200, 5000),
-      // Fail fast on Redis outage instead of buffering rate-limit commands in memory.
-      enableOfflineQueue: false,
-    });
-
-    client.on('error', (err: Error) => {
-      logger.error(`Throttler Redis error: ${err.message}`, err.stack);
-    });
-
-    return client;
-  },
-};
-
-@Module({
-  providers: [throttlerRedisProvider, AppLogger],
-  exports: [THROTTLER_REDIS_CLIENT],
-})
-class ThrottlerRedisModule {}
 
 @Module({
   imports: [
@@ -81,9 +47,10 @@ class ThrottlerRedisModule {}
       envFilePath: ['.env', '../../.env'],
       validate: validateEnv,
     }),
-    ThrottlerRedisModule,
+    AppLoggerModule,
+    RedisModule,
     ThrottlerModule.forRootAsync({
-      imports: [ThrottlerRedisModule],
+      imports: [RedisModule],
       inject: [THROTTLER_REDIS_CLIENT],
       useFactory: (redis: Redis): ThrottlerModuleOptions => {
         return {
@@ -99,13 +66,12 @@ class ThrottlerRedisModule {}
     }),
     S3Module,
     JobsModule,
-    RabbitMQModule.forRoot(),
+    RabbitMQModule,
     AuthModule,
   ],
   controllers: [AppController, HealthController],
   providers: [
     AppService,
-    AppLogger,
     { provide: APP_FILTER, useClass: HttpExceptionFilter },
     {
       provide: APP_GUARD,
@@ -113,16 +79,4 @@ class ThrottlerRedisModule {}
     },
   ],
 })
-export class AppModule implements OnModuleDestroy {
-  constructor(
-    @Inject(THROTTLER_REDIS_CLIENT) private readonly throttlerRedis: Redis,
-  ) {}
-
-  async onModuleDestroy(): Promise<void> {
-    try {
-      await this.throttlerRedis.quit();
-    } catch {
-      this.throttlerRedis.disconnect();
-    }
-  }
-}
+export class AppModule {}

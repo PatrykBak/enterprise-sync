@@ -116,7 +116,6 @@ export class DatabaseService
 
   async updateJobStatus(
     jobId: string,
-    fileId: string,
     tenantId: string,
     status: JobStatus,
     metadata?: JobStatusMetadata,
@@ -146,7 +145,6 @@ export class DatabaseService
 
     const createData: Prisma.IntegrationJobCreateInput = {
       id: jobId,
-      fileId,
       tenantId,
       status,
       ...(metadata?.expectedHash !== undefined

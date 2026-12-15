@@ -7,7 +7,7 @@ import {
 import { SkipThrottle } from '@nestjs/throttler';
 import Redis from 'ioredis';
 import { RabbitMQService } from './rabbitmq.service';
-import { THROTTLER_REDIS_CLIENT } from './throttler-redis.constants';
+import { THROTTLER_REDIS_CLIENT } from './redis.module';
 
 const READINESS_PROBE_TIMEOUT_MS = 2000;
 

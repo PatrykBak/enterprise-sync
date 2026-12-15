@@ -6,11 +6,10 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { ConfigService } from '@nestjs/config';
 import { ClsService } from 'nestjs-cls';
 import { AppController } from './app.controller';
 import { AppService, type SyncJobStatusDto } from './app.service';
-import { S3_CLIENT_TOKEN } from './s3.module';
+import { FastStreamToS3Interceptor } from './interceptors/fast-stream-s3.interceptor';
 import type { S3UploadResult } from './s3-upload-result.interface';
 
 describe('AppController', () => {
@@ -26,19 +25,9 @@ describe('AppController', () => {
     getSyncJobStatus: jest.fn(),
   };
 
-  const mockS3Client = {
-    send: jest.fn(),
-  };
-
-  const mockConfigService = {
-    getOrThrow: jest.fn().mockReturnValue('transactions-bucket'),
-  };
-
   const validMockFile: S3UploadResult = {
-    status: 'accepted',
-    fileId: '11111111-1111-4111-8111-111111111111',
+    jobId: '11111111-1111-4111-8111-111111111111',
     sha256: 'hash-123',
-    message: 'File accepted',
     objectKey:
       'tenants/tenant-a/transactions/11111111-1111-4111-8111-111111111111/file.ndjson',
   };
@@ -53,10 +42,14 @@ describe('AppController', () => {
       providers: [
         { provide: AppService, useValue: mockAppService },
         { provide: ClsService, useValue: mockClsService },
-        { provide: S3_CLIENT_TOKEN, useValue: mockS3Client },
-        { provide: ConfigService, useValue: mockConfigService },
       ],
-    }).compile();
+    })
+      .overrideInterceptor(FastStreamToS3Interceptor)
+      .useValue({
+        intercept: (_ctx: unknown, next: { handle: () => unknown }) =>
+          next.handle(),
+      })
+      .compile();
 
     appController = moduleRef.get<AppController>(AppController);
     appService = moduleRef.get(AppService);
@@ -64,7 +57,7 @@ describe('AppController', () => {
     jest.clearAllMocks();
     mockClsService.get.mockReturnValue('test-correlation-id');
     mockAppService.processSyncTransaction.mockResolvedValue(
-      validMockFile.fileId,
+      validMockFile.jobId,
     );
   });
 
@@ -104,7 +97,7 @@ describe('AppController', () => {
 
       expect(result).toEqual({
         status: 'accepted',
-        jobId: validMockFile.fileId,
+        jobId: validMockFile.jobId,
         correlationId: 'test-correlation-id',
       });
 
@@ -134,7 +127,7 @@ describe('AppController', () => {
   describe('getSyncJobStatus', () => {
     it('should return job status DTO for authenticated tenant', async () => {
       const dto: SyncJobStatusDto = {
-        jobId: validMockFile.fileId,
+        jobId: validMockFile.jobId,
         status: 'COMPLETED',
         processedCount: 10,
         skippedCount: 2,
@@ -148,20 +141,20 @@ describe('AppController', () => {
       } as unknown as Request;
 
       const result = await appController.getSyncJobStatus(
-        validMockFile.fileId,
+        validMockFile.jobId,
         userRequest,
       );
 
       expect(result).toEqual(dto);
       expect(appService.getSyncJobStatus).toHaveBeenCalledWith(
-        validMockFile.fileId,
+        validMockFile.jobId,
         'tenant-b',
       );
     });
 
     it('should throw UnauthorizedException when tenant context is missing', async () => {
       await expect(
-        appController.getSyncJobStatus(validMockFile.fileId, {} as Request),
+        appController.getSyncJobStatus(validMockFile.jobId, {} as Request),
       ).rejects.toThrow(UnauthorizedException);
     });
 
@@ -171,7 +164,7 @@ describe('AppController', () => {
       );
 
       await expect(
-        appController.getSyncJobStatus(validMockFile.fileId, validRequest),
+        appController.getSyncJobStatus(validMockFile.jobId, validRequest),
       ).rejects.toThrow(NotFoundException);
     });
   });

@@ -11,13 +11,13 @@ import { JobStatus } from '@prisma/client';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
-import type { SyncJobPayload, RabbitMQStatus } from './rabbitmq.types';
 import type { LockResult } from '../redis/redis.types';
 import {
   AppLogger,
   TX_SYNC_QUEUE,
   assertTransactionSyncTopology,
   isValidCorrelationId,
+  type SyncJobPayload,
 } from '@enterprise-sync/shared';
 import {
   DatabaseService,
@@ -29,7 +29,7 @@ import { TransactionProcessorService } from '../processor/transaction-processor.
 import {
   runWithCorrelationId,
   extractCorrelationIdFromHeaders,
-} from '../amqp-cls.interceptor';
+} from '../correlation.util';
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
@@ -74,16 +74,6 @@ export class RabbitMQConsumerService
       !this.isChannelClosed &&
       !this.isShuttingDown
     );
-  }
-
-  getStatus(): RabbitMQStatus {
-    return {
-      isConnected: this.isConnected(),
-      isChannelOpen: this.channel !== null && !this.isChannelClosed,
-      consumerTag: this.consumerTag,
-      isProcessing: this.isProcessing,
-      isShuttingDown: this.isShuttingDown,
-    };
   }
 
   private async connectAndStartConsuming(): Promise<void> {
@@ -261,7 +251,7 @@ export class RabbitMQConsumerService
 
     this.isProcessing = true;
     const streamWrapper: { stream: Readable | null } = { stream: null };
-    let fileId: string | null = null;
+    let jobId: string | null = null;
     let expectedHash: string | null = null;
     let tenantId: string | null = null;
     let lockToken: string | null = null;
@@ -295,10 +285,10 @@ export class RabbitMQConsumerService
       existingJobId?: string,
     ): Promise<void> => {
       this.logger.warn(
-        `Duplicate job detected for tenant=${dupPayload.tenantId}, hash=${dupPayload.expectedHash} (existingJobId=${existingJobId ?? 'unknown'}). Closing duplicate ${dupPayload.fileId} and removing redundant S3 object ${dupPayload.objectKey}.`,
+        `Duplicate job detected for tenant=${dupPayload.tenantId}, hash=${dupPayload.expectedHash} (existingJobId=${existingJobId ?? 'unknown'}). Closing duplicate ${dupPayload.jobId} and removing redundant S3 object ${dupPayload.objectKey}.`,
       );
 
-      await this.databaseService.closeDuplicateJob(dupPayload.fileId);
+      await this.databaseService.closeDuplicateJob(dupPayload.jobId);
 
       try {
         await this.s3ReaderService.deleteObject(
@@ -307,7 +297,7 @@ export class RabbitMQConsumerService
         );
       } catch (s3Err: unknown) {
         this.logger.warn(
-          `Failed to delete redundant S3 object ${dupPayload.objectKey} for duplicate job ${dupPayload.fileId}: ${s3Err instanceof Error ? s3Err.message : String(s3Err)}`,
+          `Failed to delete redundant S3 object ${dupPayload.objectKey} for duplicate job ${dupPayload.jobId}: ${s3Err instanceof Error ? s3Err.message : String(s3Err)}`,
         );
       }
 
@@ -315,7 +305,7 @@ export class RabbitMQConsumerService
         await releaseLockIfHeld();
       } catch (lockErr: unknown) {
         this.logger.warn(
-          `Failed to release lock after duplicate cleanup for job ${dupPayload.fileId}: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
+          `Failed to release lock after duplicate cleanup for job ${dupPayload.jobId}: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`,
         );
       }
 
@@ -332,11 +322,11 @@ export class RabbitMQConsumerService
         throw new Error('Missing or invalid payload properties');
       }
 
-      fileId = payload.fileId;
+      jobId = payload.jobId;
       expectedHash = payload.expectedHash;
       tenantId = payload.tenantId;
 
-      this.logger.log(`Processing job: fileId=${payload.fileId}`);
+      this.logger.log(`Processing job: jobId=${payload.jobId}`);
 
       const lockResult: LockResult = await this.redisLockService.acquireLock(
         payload.tenantId,
@@ -369,7 +359,7 @@ export class RabbitMQConsumerService
       const duplicate = await this.databaseService.findActiveDuplicateJob(
         payload.tenantId,
         payload.expectedHash,
-        payload.fileId,
+        payload.jobId,
       );
       if (duplicate) {
         await cleanupDuplicateAndAck(payload, duplicate.id);
@@ -377,10 +367,8 @@ export class RabbitMQConsumerService
       }
 
       try {
-        // fileId is also used as the integration_jobs primary key (jobId).
         await this.databaseService.updateJobStatus(
-          payload.fileId,
-          payload.fileId,
+          payload.jobId,
           payload.tenantId,
           JobStatus.PROCESSING,
           { expectedHash: payload.expectedHash },
@@ -404,13 +392,12 @@ export class RabbitMQConsumerService
 
       const { processedCount, skippedCount } =
         await this.transactionProcessor.processFileWithStream(
-          payload.fileId,
+          payload.jobId,
           lines,
         );
 
       await this.databaseService.updateJobStatus(
-        payload.fileId,
-        payload.fileId,
+        payload.jobId,
         payload.tenantId,
         JobStatus.COMPLETED,
         {
@@ -425,7 +412,7 @@ export class RabbitMQConsumerService
         await releaseLockIfHeld();
       } catch (lockError: unknown) {
         this.logger.warn(
-          `Job ${payload.fileId} already COMPLETED in PostgreSQL, but failed to release Redis lock: ${lockError instanceof Error ? lockError.message : String(lockError)}`,
+          `Job ${payload.jobId} already COMPLETED in PostgreSQL, but failed to release Redis lock: ${lockError instanceof Error ? lockError.message : String(lockError)}`,
         );
       }
 
@@ -443,7 +430,7 @@ export class RabbitMQConsumerService
     } catch (error: unknown) {
       if (isCompleted) {
         this.logger.warn(
-          `Post-completion operation failed for already COMPLETED job ${fileId ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
+          `Post-completion operation failed for already COMPLETED job ${jobId ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
         );
         return;
       }
@@ -463,11 +450,10 @@ export class RabbitMQConsumerService
           `Routing message to DLQ (fatal: ${isFatal}, redelivered: ${isRedelivered})`,
         );
 
-        if (fileId && tenantId) {
+        if (jobId && tenantId) {
           try {
             await this.databaseService.updateJobStatus(
-              fileId,
-              fileId,
+              jobId,
               tenantId,
               JobStatus.FAILED,
               expectedHash ? { expectedHash } : undefined,
@@ -581,7 +567,7 @@ export class RabbitMQConsumerService
     }
 
     const payloadSchema = z.object({
-      fileId: z.string().uuid('fileId must be a valid UUID'),
+      jobId: z.string().uuid('jobId must be a valid UUID'),
       objectKey: z.string().min(1, 'objectKey is required'),
       bucket: z.string().optional(),
       expectedHash: z.string().min(1, 'expectedHash is required'),

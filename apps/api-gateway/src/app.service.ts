@@ -56,7 +56,7 @@ export class AppService {
       let createResult: CreatePendingJobResult;
       try {
         createResult = await this.jobsRepository.createPendingJob(
-          uploadedFile.fileId,
+          uploadedFile.jobId,
           tenantId,
           expectedHash,
         );
@@ -78,7 +78,7 @@ export class AppService {
 
     const payload: SyncJobPayload = {
       messageId: randomUUID(),
-      fileId: uploadedFile.fileId,
+      jobId: uploadedFile.jobId,
       objectKey: uploadedFile.objectKey,
       bucket: this.bucketName,
       expectedHash,
@@ -90,12 +90,12 @@ export class AppService {
     try {
       await this.rabbitMQService.publish(payload, correlationId);
       this.logger.log(
-        `Event successfully published to the broker for file: ${uploadedFile.fileId}`,
+        `Event successfully published to the broker for job: ${uploadedFile.jobId}`,
       );
-      return uploadedFile.fileId;
+      return uploadedFile.jobId;
     } catch (error: unknown) {
       this.logger.error(
-        `Failed to publish event for file ${uploadedFile.fileId}:`,
+        `Failed to publish event for job ${uploadedFile.jobId}:`,
         error instanceof Error ? error.stack : String(error),
       );
 
@@ -103,10 +103,10 @@ export class AppService {
 
       if (this.jobsRepository) {
         try {
-          await this.jobsRepository.deletePendingJob(uploadedFile.fileId);
+          await this.jobsRepository.deletePendingJob(uploadedFile.jobId);
         } catch (dbErr: unknown) {
           this.logger.error(
-            `Failed to delete pending job ${uploadedFile.fileId} during rollback:`,
+            `Failed to delete pending job ${uploadedFile.jobId} during rollback:`,
             dbErr instanceof Error ? dbErr.stack : String(dbErr),
           );
         }

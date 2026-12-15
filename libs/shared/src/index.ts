@@ -1,4 +1,5 @@
 export { AppLogger } from './app.logger.js';
+export { AppLoggerModule } from './app-logger.module.js';
 export {
   INTEGRATION_EVENTS_EXCHANGE,
   INTEGRATION_EVENTS_DLX,

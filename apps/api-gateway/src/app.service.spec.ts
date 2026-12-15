@@ -20,10 +20,8 @@ describe('AppService', () => {
   let findJobByIdForTenantMock: jest.Mock;
 
   const uploadedFile: S3UploadResult = {
-    status: 'accepted',
-    fileId: '11111111-1111-4111-8111-111111111111',
+    jobId: '11111111-1111-4111-8111-111111111111',
     sha256: 'a'.repeat(64),
-    message: 'File accepted',
     objectKey:
       'tenants/tenant-a/transactions/11111111-1111-4111-8111-111111111111/data.ndjson',
   };
@@ -70,15 +68,15 @@ describe('AppService', () => {
       'tenant-a',
     );
 
-    expect(jobId).toBe(uploadedFile.fileId);
+    expect(jobId).toBe(uploadedFile.jobId);
     expect(createPendingJobMock).toHaveBeenCalledWith(
-      uploadedFile.fileId,
+      uploadedFile.jobId,
       'tenant-a',
       uploadedFile.sha256,
     );
     expect(publishMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        fileId: uploadedFile.fileId,
+        jobId: uploadedFile.jobId,
         objectKey: uploadedFile.objectKey,
         bucket: 'transactions-bucket',
         expectedHash: uploadedFile.sha256,
@@ -154,7 +152,7 @@ describe('AppService', () => {
         abortSignal: expect.any(AbortSignal) as AbortSignal,
       }),
     );
-    expect(deletePendingJobMock).toHaveBeenCalledWith(uploadedFile.fileId);
+    expect(deletePendingJobMock).toHaveBeenCalledWith(uploadedFile.jobId);
   });
 
   describe('getSyncJobStatus', () => {
@@ -162,8 +160,7 @@ describe('AppService', () => {
       const createdAt = new Date('2026-12-14T19:00:00.000Z');
       const updatedAt = new Date('2026-12-14T19:01:00.000Z');
       findJobByIdForTenantMock.mockResolvedValueOnce({
-        id: uploadedFile.fileId,
-        fileId: uploadedFile.fileId,
+        id: uploadedFile.jobId,
         tenantId: 'tenant-a',
         expectedHash: 'secret-internal-hash',
         status: 'COMPLETED',
@@ -174,16 +171,16 @@ describe('AppService', () => {
       });
 
       const result = await appService.getSyncJobStatus(
-        uploadedFile.fileId,
+        uploadedFile.jobId,
         'tenant-a',
       );
 
       expect(findJobByIdForTenantMock).toHaveBeenCalledWith(
-        uploadedFile.fileId,
+        uploadedFile.jobId,
         'tenant-a',
       );
       expect(result).toEqual({
-        jobId: uploadedFile.fileId,
+        jobId: uploadedFile.jobId,
         status: 'COMPLETED',
         processedCount: 42,
         skippedCount: 3,
@@ -204,7 +201,7 @@ describe('AppService', () => {
       findJobByIdForTenantMock.mockResolvedValueOnce(null);
 
       await expect(
-        appService.getSyncJobStatus(uploadedFile.fileId, 'tenant-b'),
+        appService.getSyncJobStatus(uploadedFile.jobId, 'tenant-b'),
       ).rejects.toThrow(NotFoundException);
     });
   });

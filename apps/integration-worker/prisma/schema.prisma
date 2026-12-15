@@ -15,7 +15,6 @@ enum JobStatus {
 
 model IntegrationJob {
   id             String    @id @default(uuid()) @db.Uuid
-  fileId         String    @unique
   tenantId       String
   expectedHash   String?
   status         JobStatus @default(PENDING)
