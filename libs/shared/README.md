@@ -9,7 +9,7 @@ Shared TypeScript library used by `api-gateway` and `integration-worker`.
 | `AppLogger` | NestJS `ConsoleLogger` subclass that prefixes every message with the current correlation ID from `nestjs-cls`. |
 | `AppLoggerModule` | `@Global()` NestJS module providing and exporting `AppLogger`. |
 | `SyncJobPayload` | Shared event contract published by `api-gateway` and consumed by `integration-worker`. |
-| `CORRELATION_ID_REGEX` / `isValidCorrelationId` | Validation regex and guard for `x-correlation-id` values (`^[a-zA-Z0-9._-]{1,128}$`). |
+| `CORRELATION_ID_REGEX` / `TENANT_ID_REGEX` / `isValidCorrelationId` | Validation regexes (`^[a-zA-Z0-9._-]{1,128}$`) and guard for `x-correlation-id` and `tenantId` values. |
 | `assertTransactionSyncTopology` | Shared amqplib helper asserting `integration.events`, `integration.events.dlx`, `tx-sync-jobs-v2`, `tx-sync-jobs-dlq`, and bindings. |
 | `INTEGRATION_EVENTS_EXCHANGE`, `INTEGRATION_EVENTS_DLX`, `TX_SYNC_QUEUE`, `TX_SYNC_DLQ`, `TX_SYNC_ROUTING_KEY` | RabbitMQ topology constants shared by publisher and consumer. |
 

@@ -28,7 +28,7 @@ The worker declares this topology on startup via `assertTransactionSyncTopology`
 | Field | Required | Notes |
 | --- | --- | --- |
 | `jobId` | **yes** | UUID. Primary key `IntegrationJob.id`. |
-| `objectKey` | **yes** | S3 object key (`tenants/<tenantId>/transactions/<jobId>/<safeName>`). Must start with `tenants/<tenantId>/transactions/` and contain no `..`. |
+| `objectKey` | **yes** | S3 object key (`tenants/<tenantId>/transactions/<jobId>/<safeName>`). Must start with `tenants/<tenantId>/transactions/<jobId>/`, include a filename, and contain no `..` or `\`. |
 | `bucket` | no | Falls back to `S3_BUCKET_NAME`. |
 | `expectedHash` | **yes** | SHA-256 of the file; used for PostgreSQL deduplication and the Redis lock key. |
 | `correlationId` | **yes** | Propagated into `nestjs-cls` (`correlation.util.ts`) and added to every log line. |
@@ -62,7 +62,7 @@ Invalid or missing fields are treated as fatal errors and route the message to `
 
 ## PII masking
 
-`maskAccount` trims the account string and masks according to trimmed length:
+`maskAccount` strips all whitespace (leading, trailing, and internal via `.replace(/\s+/g, '')`) and masks according to the normalized length:
 
 - `length <= 8` → `******`
 - `9..11` characters → `******<last4>`
@@ -70,6 +70,7 @@ Invalid or missing fields are treated as fatal errors and route the message to `
 
 ```text
 PL12345678901234567890123456 → PL******3456
+PL 1234 5678 9012 3456       → PL******3456
 DE89370400440532013000       → DE******3000
 12345678901                  → ******8901
 12345678                     → ******

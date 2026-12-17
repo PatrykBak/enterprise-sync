@@ -22,13 +22,13 @@ HTTP entry point for the Enterprise Sync system. The gateway authenticates clien
 | `POST` | `/api/sync-transactions` | JWT with `admin` role | Streams an NDJSON file to MinIO, creates a `PENDING` job, and publishes an event. |
 | `GET` | `/api/sync-transactions/:jobId` | Authenticated JWT | Returns job status and counts scoped to the caller's `tenantId` (`404` otherwise). |
 | `GET` | `/health/liveness` | Public | Checks HTTP process availability. |
-| `GET` | `/health/readiness` | Public | Checks RabbitMQ connection state and Redis `PING`. |
+| `GET` | `/health/readiness` | Public | Checks RabbitMQ connection state, PostgreSQL `SELECT 1`, and Redis `PING`. |
 
 For a complete upload example, see the [end-to-end walkthrough](../../README.md#end-to-end-upload-walkthrough) in the root README.
 
 ## Authentication & RBAC
 
-`AuthService` validates `clientSecret` against `DEV_SECRET_TOKEN` using `crypto.timingSafeEqual` over SHA-256 digests and signs a JWT containing `{ sub, tenantId, role }`:
+`AuthService` validates `clientSecret` using `crypto.timingSafeEqual` over SHA-256 digests (`DEV_SECRET_TOKEN` for `tenant-a` / `EXPECTED_CLIENT_ID`, and `DEV_USER_SECRET_TOKEN` for `tenant-b`) and signs a JWT containing `{ sub, tenantId, role }`:
 
 | `clientId` | `tenantId` | `role` | Upload (`POST`) | Status (`GET`) |
 | --- | --- | --- | --- | --- |
@@ -105,8 +105,9 @@ Variables are loaded from `.env` in the service directory or the repository root
 | --- | --- | --- | --- |
 | `NODE_ENV` | no | `development` | `development`, `production`, or `test`. |
 | `PORT` | no | `3000` | HTTP server port. |
-| `DATABASE_URL` | **yes** | — | PostgreSQL connection string for `JobsRepository`. |
-| `DEV_SECRET_TOKEN` | **yes** | — | Secret compared with `clientSecret` during login. |
+| `DATABASE_URL` | **yes** | — | PostgreSQL connection string for `JobsRepository` and readiness checks. |
+| `DEV_SECRET_TOKEN` | **yes** | — | Secret compared with `clientSecret` for `tenant-a` (`admin`) and `EXPECTED_CLIENT_ID`. |
+| `DEV_USER_SECRET_TOKEN` | conditional | `dev-user-secret-token` | Secret compared with `clientSecret` for `tenant-b` (`user`); **required** in `production`. |
 | `EXPECTED_CLIENT_ID` | no | `admin-client` | Optional admin client ID alias for `tenant-a`. |
 | `JWT_SECRET` | **yes** | — | Min 16 chars (min 32 chars in `production`). |
 | `CORS_ORIGINS` | no | empty | Comma-separated allowed CORS origins. |
@@ -138,7 +139,7 @@ PostgreSQL, RabbitMQ, Redis, and MinIO (with `S3_BUCKET_NAME` created by `minio-
 | Endpoint | Success response | Dependency checks |
 | --- | --- | --- |
 | `GET /health/liveness` | `200 OK` with `{ "status": "ok" }` | None. |
-| `GET /health/readiness` | `200 OK` with dependency details | RabbitMQ connection state and Redis `PING`; returns `503 Service Unavailable` when either check fails. |
+| `GET /health/readiness` | `200 OK` with dependency details | RabbitMQ connection state, PostgreSQL `SELECT 1` (`2 s` timeout), and Redis `PING` (`2 s` timeout); returns `503 Service Unavailable` when any check fails. |
 
 ## Tests
 
@@ -165,11 +166,11 @@ pnpm --filter api-gateway test:e2e
 | Symptom | Cause and fix |
 | --- | --- |
 | Startup fails with validation error | Check the required variables in `.env`; see `.env.example`. |
-| `401 Invalid client credentials` | Use `tenant-a`, `tenant-b`, or `EXPECTED_CLIENT_ID` with `DEV_SECRET_TOKEN`. |
+| `401 Invalid client credentials` | Use `tenant-a` or `EXPECTED_CLIENT_ID` with `DEV_SECRET_TOKEN`, or `tenant-b` with `DEV_USER_SECRET_TOKEN`. |
 | `403 Forbidden` on upload | Token belongs to `tenant-b` (`role: user`); use `tenant-a` (`role: admin`). |
 | `409 Conflict` on upload | Same file hash already has an active or completed job for this tenant. |
 | `400 Checksum mismatch` | Recalculate the SHA-256 hash of the exact uploaded bytes. |
 | `NoSuchBucket` or an S3 upload error | Verify `minio-init` created `S3_BUCKET_NAME` and check S3 credentials. |
-| Readiness returns `503` | Check RabbitMQ and Redis connectivity and credentials. |
+| Readiness returns `503` | Check RabbitMQ, PostgreSQL (`DATABASE_URL`), and Redis connectivity and credentials. |
 | `503 System temporarily unavailable` | RabbitMQ publication failed; S3 object and `PENDING` DB row were rolled back. |
 | `EADDRINUSE` | Port `3000` is already in use; stop the other process or change `PORT`. |

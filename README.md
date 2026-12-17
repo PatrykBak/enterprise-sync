@@ -100,12 +100,12 @@ The generator lives at the repository root (`generate-dummy.js`). It writes `dum
 
 ### 2. Obtain an access token
 
-`AuthService` configures two tenant accounts (both authenticated against `DEV_SECRET_TOKEN` from `.env`):
+`AuthService` configures two tenant accounts (`tenant-a` / `EXPECTED_CLIENT_ID` authenticated against `DEV_SECRET_TOKEN`, and `tenant-b` authenticated against `DEV_USER_SECRET_TOKEN`—default `dev-user-secret-token`, required in production):
 
-| `clientId` | `tenantId` in JWT | `role` in JWT | Allowed operations |
-| --- | --- | --- | --- |
-| `tenant-a` (or `EXPECTED_CLIENT_ID`, default `admin-client`) | `tenant-a` | `admin` | Upload NDJSON (`POST /api/sync-transactions`) and inspect `tenant-a` jobs (`GET /api/sync-transactions/:jobId`). |
-| `tenant-b` | `tenant-b` | `user` | Read-only role: `403 Forbidden` on `POST /api/sync-transactions`; `GET /api/sync-transactions/:jobId` returns only `tenant-b` jobs (`404` for other tenants). |
+| `clientId` | Secret env var | `tenantId` in JWT | `role` in JWT | Allowed operations |
+| --- | --- | --- | --- | --- |
+| `tenant-a` (or `EXPECTED_CLIENT_ID`, default `admin-client`) | `DEV_SECRET_TOKEN` | `tenant-a` | `admin` | Upload NDJSON (`POST /api/sync-transactions`) and inspect `tenant-a` jobs (`GET /api/sync-transactions/:jobId`). |
+| `tenant-b` | `DEV_USER_SECRET_TOKEN` | `tenant-b` | `user` | Read-only role: `403 Forbidden` on `POST /api/sync-transactions`; `GET /api/sync-transactions/:jobId` returns only `tenant-b` jobs (`404` for other tenants). |
 
 Login as `tenant-a` (`admin`):
 
@@ -263,12 +263,12 @@ Both E2E suites are **destructive** to local test state: they clear `Integration
 | --- | --- |
 | `Cannot find module ...\scripts\generate-dummy.js` | The generator script is located at the repository root. Run `node generate-dummy.js` directly. |
 | `NoSuchBucket` on upload | Check `docker compose logs minio-init` or verify `S3_BUCKET_NAME` exists in MinIO. |
-| `401 Invalid client credentials` | `clientId` must be `tenant-a`, `tenant-b`, or `EXPECTED_CLIENT_ID`, and `clientSecret` must match `DEV_SECRET_TOKEN` in `.env`. |
+| `401 Invalid client credentials` | `clientId` must be `tenant-a` / `EXPECTED_CLIENT_ID` (with `DEV_SECRET_TOKEN`) or `tenant-b` (with `DEV_USER_SECRET_TOKEN`) in `.env`. |
 | `403 Forbidden` on `POST /api/sync-transactions` | Authenticated user has role `user` (`tenant-b`). Login with `tenant-a` (or `EXPECTED_CLIENT_ID`) for `admin` upload access. |
 | `409 Conflict` on upload | An active (`PENDING`/`PROCESSING`) or `COMPLETED` job already exists for this `(tenantId, expectedHash)`. Poll `GET /api/sync-transactions/:jobId` with the returned `jobId`. |
 | `400 Checksum mismatch` | `X-Expected-Hash` does not match the computed SHA-256 of the uploaded bytes. |
 | `503 System temporarily unavailable` | RabbitMQ publication failed; the S3 object and `PENDING` DB row were rolled back. |
-| Readiness probe returns `503` | RabbitMQ, Redis, or (for worker) PostgreSQL is unreachable. |
+| Readiness probe returns `503` | RabbitMQ, PostgreSQL, or Redis is unreachable. |
 | `EADDRINUSE` | Port `3000` or `3001` is already in use by another process. |
 
 ## Further documentation
